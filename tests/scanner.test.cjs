@@ -127,7 +127,11 @@ function scanner(options = {}) {
         if (target.pathname === '/market/mylistings/') {
             return response({ success: true, buy_orders: orders }, options.listStatus)
         }
-        if (target.pathname === '/market/userbillinginfo') return response({ wallet_info: { wallet_currency: 1 } })
+        if (target.pathname === '/market/actions' && target.searchParams.get('q') === 'QueryUserBillingInfo') {
+            assert.equal(target.searchParams.get('qp'), '[]')
+            assert.equal(request.headers['x-valve-request-type'], 'queryAction')
+            return response({ data: { success: true, wallet_info: { wallet_currency: 1 } } }, options.walletStatus)
+        }
         if (target.pathname === '/market/actions' && request.method === 'POST') {
             const { mp: [id] } = JSON.parse(request.body)
             assert.equal(local.scanStatusSORS.pendingCancellation.orderId, id)
@@ -165,14 +169,14 @@ function scanner(options = {}) {
     function openTab(id) {
         const listener = event()
         tabs.set(id, listener)
-        const send = (msg) => deliver(workerMessages, msg, { tab: { id, url: base }, url: base })
+        const send = (msg, sender) => deliver(workerMessages, msg, { tab: { id, url: base }, url: base, frameId: 0, ...sender })
         const context = vm.createContext({ URL, Date: Clock, AbortController, console: quiet, fetch, setTimeout: timed,
             clearTimeout: (key) => timers.delete(key), location: new URL(base), window: { addEventListener() {} },
             chrome: { storage, runtime: { onMessage: listener, sendMessage: send } } })
         for (const file of ['market/steam-currency.js', 'market/account-market-data.js', 'scanner/item-prices.js', 'scanner/runner.js']) {
             load(context, 'site/' + file)
         }
-        return { start: () => send({ type: 'sors-scan-start' }), stop: () => send({ type: 'sors-scan-stop' }),
+        return { start: (sender) => send({ type: 'sors-scan-start' }, sender), stop: () => send({ type: 'sors-scan-stop' }),
             close: () => { tabs.delete(id); removed.emit(id) } }
     }
 
@@ -185,6 +189,40 @@ function scanner(options = {}) {
         finished: () => until(() => !session.scanOwner && !!local.scanStatusSORS?.finishedAt)
     }
 }
+
+test('Start uses the current Buy Orders tab after an in-page Steam navigation', async () => {
+    const s = scanner()
+    const result = await s.tab.start({ url: 'https://steamcommunity.com/market/activelistings' })
+    assert.equal(result.ok, true)
+    await s.finished()
+    assert.equal(s.local.scanStatusSORS.phase, 'completed')
+    assert.deepEqual(s.items, ['Item 1'])
+})
+
+test('Start rejects stale Buy Orders context after the tab leaves the page', async () => {
+    const s = scanner()
+    const result = await s.tab.start({ tab: { id: 1, url: 'https://steamcommunity.com/market/activelistings' } })
+    assert.equal(result.ok, false)
+    assert.equal(s.local.scanStatusSORS, undefined)
+    assert.deepEqual(s.items, [])
+})
+
+test('Start rejects a message from a child frame on the Buy Orders page', async () => {
+    const s = scanner()
+    const result = await s.tab.start({ frameId: 2 })
+    assert.equal(result.ok, false)
+    assert.equal(s.local.scanStatusSORS, undefined)
+})
+
+test('a rejected wallet action stops the scan before reading price or submitting cancellations', async () => {
+    const s = scanner({ walletStatus: 401, initial: { cancelFirstOrdersSORS: true, cancelHighOrdersSORS: true } })
+    assert.equal((await s.tab.start()).ok, true)
+    await s.finished()
+    assert.equal(s.local.scanStatusSORS.phase, 'error')
+    assert.match(s.local.scanStatusSORS.error, /wallet settings could not be loaded/i)
+    assert.deepEqual(s.items, [])
+    assert.deepEqual(s.posts, [])
+})
 
 for (const commodity of [true, false]) {
     test('the direct book preserves the existing price estimate for ' + (commodity ? 'commodities' : 'individual items'), async () => {

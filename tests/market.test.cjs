@@ -37,12 +37,24 @@ function buyOrders(currency) {
 
 function wallet(currency) {
     return {
-        wallet_info: {
-            wallet_currency: currency,
-            wallet_market_minimum: 1,
-            wallet_currency_increment: 1
+        data: {
+            success: true,
+            wallet_info: {
+                wallet_currency: currency,
+                wallet_market_minimum: 1,
+                wallet_currency_increment: 1
+            }
         }
     }
+}
+
+function assertWalletRequest(url, options) {
+    assert.equal(url.pathname, '/market/actions')
+    assert.equal(url.searchParams.get('q'), 'QueryUserBillingInfo')
+    assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [])
+    assert.equal(options.headers['x-valve-request-type'], 'queryAction')
+    assert.equal(options.cache, 'no-store')
+    assert.equal(options.redirect, 'error')
 }
 
 test('a new account read refreshes the wallet after an account currency change', async () => {
@@ -51,7 +63,7 @@ test('a new account read refreshes the wallet after an account currency change',
     const market = loadMarketData(async (url, options) => {
         assert.equal(options.cache, 'no-store')
         if (url === '/market/mylistings/?norender=1') return jsonResponse(buyOrders(currency))
-        assert.equal(url, '/market/userbillinginfo')
+        assertWalletRequest(url, options)
         walletRequests++
         return jsonResponse(wallet(currency))
     })
@@ -73,9 +85,9 @@ test('concurrent readers share only the pending wallet request', { timeout: 2000
     let walletRequests = 0
     const walletStarted = new Promise((resolve) => { announceWallet = resolve })
     const walletResponse = new Promise((resolve) => { finishWallet = resolve })
-    const market = loadMarketData(async (url) => {
+    const market = loadMarketData(async (url, options) => {
         if (url === '/market/mylistings/?norender=1') return jsonResponse(buyOrders(18))
-        assert.equal(url, '/market/userbillinginfo')
+        assertWalletRequest(url, options)
         walletRequests++
         announceWallet()
         return walletResponse
@@ -98,9 +110,9 @@ test('concurrent readers share only the pending wallet request', { timeout: 2000
 
 test('a failed wallet response can recover on the next account read', async () => {
     let walletRequests = 0
-    const market = loadMarketData(async (url) => {
+    const market = loadMarketData(async (url, options) => {
         if (url === '/market/mylistings/?norender=1') return jsonResponse(buyOrders(18))
-        assert.equal(url, '/market/userbillinginfo')
+        assertWalletRequest(url, options)
         walletRequests++
         return walletRequests === 1 ? jsonResponse({}, 429) : jsonResponse(wallet(18))
     })
@@ -108,6 +120,40 @@ test('a failed wallet response can recover on the next account read', async () =
     assert.equal((await market.getBuyOrders()).wallet, null)
     assert.equal((await market.getBuyOrders()).wallet.wallet_currency, 18)
     assert.equal(walletRequests, 2)
+})
+
+for (const invalid of [
+    { success: false, wallet_info: { wallet_currency: 18 } },
+    { success: true },
+    { success: true, wallet_info: { wallet_currency: 0 } }
+]) {
+    test('an unsuccessful or incomplete billing action cannot supply wallet settings: ' + JSON.stringify(invalid), async () => {
+        let walletRequests = 0
+        const market = loadMarketData(async (url, options) => {
+            if (url === '/market/mylistings/?norender=1') return jsonResponse(buyOrders(18))
+            assertWalletRequest(url, options)
+            walletRequests++
+            return walletRequests === 1 ? jsonResponse({ data: invalid }) : jsonResponse(wallet(18))
+        })
+
+        assert.equal((await market.getBuyOrders()).wallet, null)
+        assert.equal((await market.getBuyOrders()).wallet.wallet_currency, 18)
+    })
+}
+
+test('billing action preserves non-default currency rounding settings', async () => {
+    const market = loadMarketData(async (url, options) => {
+        if (url === '/market/mylistings/?norender=1') return jsonResponse(buyOrders(18))
+        assertWalletRequest(url, options)
+        const response = wallet(18)
+        response.data.wallet_info.wallet_market_minimum = '300'
+        response.data.wallet_info.wallet_currency_increment = '100'
+        return jsonResponse(response)
+    })
+
+    const result = await market.getBuyOrders()
+    assert.equal(result.wallet.floor, 300)
+    assert.equal(result.wallet.increment, 100)
 })
 
 test('cancellation forwards its abort signal and preserves the exact order ID', async () => {

@@ -109,15 +109,17 @@ async function callRunner(owner, type) {
 }
 
 async function startScan(sender) {
+    const tab = sender.tab
+    // The content script's sender URL can predate navigation within Steam Market.
+    if (!Number.isInteger(tab?.id) || tab.id < 0 || sender.frameId !== 0 || !isBuyOrdersPage(tab.url ?? sender.url)) {
+        return { ok: false, error: 'Open the Steam Buy Orders page to start a scan.' }
+    }
+
     const previous = await readOwner()
     if (previous) {
         const reply = await callRunner(previous, 'sors-run-status').catch(() => null)
         if (reply?.active) return { ok: false, error: 'A scan is already running.' }
         await finishInterrupted(previous, 'stopped', 'The previous scan tab is no longer available.')
-    }
-    const tab = sender.tab
-    if (!tab?.id || !isBuyOrdersPage(sender.url ?? tab.url)) {
-        return { ok: false, error: 'Open the Steam Buy Orders page to start a scan.' }
     }
     const owner = { tabId: tab.id, runId: crypto.randomUUID() }
     await chrome.storage.session.set({ [ownerKey]: owner })

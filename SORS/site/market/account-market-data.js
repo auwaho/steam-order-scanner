@@ -75,9 +75,12 @@ var SORSAccountMarketData = (() => {
 
     function getMarketWallet() {
         // Steam uses this endpoint for price rounding. Keep only the fields needed for calculations.
-        return walletRequest ??= fetch('/market/userbillinginfo', { cache: 'no-store', redirect: 'error' })
-            .then(async (response) => {
-                const wallet = response.ok ? (await response.json()).wallet_info : null
+        return walletRequest ??= queryAction(actionPath, 'QueryUserBillingInfo', [])
+            .then((response) => {
+                if (response?.success !== true && response?.success !== 1) {
+                    throw new Error('Steam wallet settings unavailable')
+                }
+                const wallet = response.wallet_info
                 const currency = Number(wallet?.wallet_currency)
                 const floor = Number(wallet?.wallet_market_minimum) || 1
                 const increment = Number(wallet?.wallet_currency_increment) || 1
