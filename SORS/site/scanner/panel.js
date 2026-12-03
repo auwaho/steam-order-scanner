@@ -30,6 +30,7 @@ var SORSScanPanel = (() => {
         let status
         let summary
         let summaryError
+        let summaryWarning
         let summaryLoading = false
         let actionError
         let pendingAction
@@ -121,16 +122,18 @@ var SORSScanPanel = (() => {
             if (!active) return
             const phase = status?.phase
             const busy = activePhases.has(phase)
+            const orderWarning = (!busy && summaryWarning) || status?.orderLoadWarning || ''
             const checked = Math.max(0, Number(status?.checked) || 0)
             const total = Math.max(0, Number(status?.total) || 0)
             const count = total || phase === 'completed' ? `${checked} / ${total}` : ''
-            const label = phaseLabels[phase] || 'Ready to scan'
+            const label = phaseLabels[phase] || ''
             const retryAt = Number(status?.retryAt)
             const seconds = phase === 'retrying' && Number.isFinite(retryAt) ? Math.ceil((retryAt - Date.now()) / 1000) : 0
             const retryTime = seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : seconds > 0 ? `${seconds}s` : ''
             const autoCancel = cancelHighOrders || cancelFirstOrders
             if (collapsed) {
-                const shortStatus = [retryTime ? `Retrying in ${retryTime}` : label]
+                const statusText = retryTime ? `Retrying in ${retryTime}` : label
+                const shortStatus = statusText ? [statusText] : []
                 if (count) shortStatus.push(count)
                 if (summary) {
                     if (!count || summary.count !== total) shortStatus.push(`${summary.count} ${summary.orderLabel}`)
@@ -140,12 +143,14 @@ var SORSScanPanel = (() => {
                 const failure = actionError || (phase === 'error' && status.error) ||
                     (summaryError && 'Buy order totals unavailable')
                 if (failure) shortStatus.push(failure)
+                if (orderWarning && orderWarning !== failure) shortStatus.push(orderWarning)
                 compactStatus.textContent = shortStatus.join(' · ')
             } else {
                 compactStatus.textContent = ''
             }
             panel.dataset.phase = phase || 'idle'
-            compactStatus.hidden = !collapsed
+            compactStatus.hidden = !collapsed || !compactStatus.textContent
+            progressLine.hidden = !phase
             if (phaseText.textContent !== label) phaseText.textContent = label
             countText.textContent = count ? `${count} checked` : ''
             countText.hidden = !count
@@ -183,7 +188,7 @@ var SORSScanPanel = (() => {
             results.textContent = resultParts.join(' · ')
             results.hidden = !resultParts.length
 
-            const error = actionError || status?.error || ''
+            const error = [...new Set([orderWarning, actionError || status?.error].filter(Boolean))].join(' ')
             if (latestError.textContent !== error) latestError.textContent = error
             latestError.hidden = !error
             const recentIssues = Array.isArray(status?.recentIssues) ? status.recentIssues.slice(-3) : []
@@ -201,6 +206,7 @@ var SORSScanPanel = (() => {
         function setSummary(data) {
             summaryLoading = data === undefined
             summaryError = data === null ? 'Buy order totals unavailable. Refresh to try again.' : undefined
+            if (data !== undefined) summaryWarning = data?.warning
             if (data === null) summary = undefined
             if (data) {
                 const totals = new Map()
@@ -259,7 +265,9 @@ var SORSScanPanel = (() => {
             if (changes.scanStatusSORS) {
                 receivedStatus = true
                 const previousPhase = status?.phase
+                const previousRun = status?.runId
                 status = changes.scanStatusSORS.newValue
+                if (status?.runId !== previousRun) summaryWarning = undefined
                 const run = status?.runId || status?.startedAt
                 if (activePhases.has(previousPhase) && !activePhases.has(status?.phase) &&
                     (status?.canceled || status?.failedCancellations) && (!run || refreshedRun !== run)) {
@@ -286,7 +294,8 @@ var SORSScanPanel = (() => {
         chrome.storage.onChanged.addListener(onStorageChanged)
         chrome.storage.local.get(['scanStatusSORS', 'scanPanelCollapsedSORS', 'cancelHighOrdersSORS', 'cancelFirstOrdersSORS'], (saved) => {
             if (!active) return
-            if (!receivedStatus) status = saved.scanStatusSORS
+            // Only a scan still in progress needs live controls when the panel opens.
+            if (!receivedStatus && activePhases.has(saved.scanStatusSORS?.phase)) status = saved.scanStatusSORS
             if (!receivedCollapse) collapsed = !!saved.scanPanelCollapsedSORS
             if (!receivedCancelHigh) cancelHighOrders = !!saved.cancelHighOrdersSORS
             if (!receivedCancelFirst) cancelFirstOrders = !!saved.cancelFirstOrdersSORS

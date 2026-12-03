@@ -120,6 +120,32 @@ test('a completed snapshot with no live report still shows its rows and its curr
     assert.equal(report.rows[0].children[2].textContent, '1.00€')
 })
 
+test('the displayed report keeps its order-load warning alongside later scan issues', () => {
+    const warning = 'Loaded 50 buy orders. Steam reported 60.'
+    const savedWarning = 'Loaded 40 buy orders. Steam reported 45.'
+    const status = { runId: 'live', phase: 'scanning', checked: 1, total: 50, orderLoadWarning: warning }
+    const report = openReport({
+        scanStatusSORS: status,
+        scanTableBadSORS: [entry('Current')],
+        scanLastCompletedSORS: {
+            runId: 'previous', rows: [entry('Saved')], currencyAffixes: ['$', ''], orderLoadWarning: savedWarning
+        }
+    })
+    const issue = report.getElementById('scanIssue')
+    assert.equal(issue.hidden, false)
+    assert.equal(issue.textContent, warning)
+
+    report.update({ scanStatusSORS: { ...status, recentIssues: ['Current item: Steam request failed (429)'] } })
+    assert.equal(issue.textContent, warning + ' Current item: Steam request failed (429)')
+    report.getElementById('switchReport').click()
+    assert.equal(issue.textContent, savedWarning + ' Current item: Steam request failed (429)')
+    report.getElementById('switchReport').click()
+    assert.equal(issue.textContent, warning + ' Current item: Steam request failed (429)')
+
+    report.update({ scanStatusSORS: { ...status, recentIssues: [warning] } })
+    assert.equal(issue.textContent, warning)
+})
+
 test('the status line includes the active item and clears it after the scan completes', () => {
     const status = { runId: 'live', phase: 'scanning', checked: 1, total: 2, itemName: 'Dreams & Nightmares Case' }
     const report = openReport({ scanStatusSORS: status })

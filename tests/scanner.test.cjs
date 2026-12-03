@@ -62,6 +62,14 @@ function response(data, status = 200) {
         text: async () => typeof data === 'string' ? data : JSON.stringify(data) }
 }
 
+function buyOrdersPage(orders, start, count, total = orders.length) {
+    const page = orders.slice(start, start + count)
+    return { data: {
+        eResult: 1, cTotalBuyOrders: total, bMore: start + page.length < total,
+        rgBuyOrders: page.map(({ description, ...order }) => ({ order, description }))
+    } }
+}
+
 function scanner(options = {}) {
     let now = 1700000000000
     const tabs = new Map()
@@ -74,6 +82,7 @@ function scanner(options = {}) {
     const posts = []
     const items = []
     const pages = []
+    const listRequests = []
     const session = {}
     const local = { accountWideScanSettingsSORS: true, delayPerOrderSORS: 0, ...options.initial }
     const orders = options.orders || [order(1)]
@@ -124,8 +133,13 @@ function scanner(options = {}) {
 
     async function fetch(url, request = {}) {
         const target = new URL(url, base)
-        if (target.pathname === '/market/mylistings/') {
-            return response({ success: true, buy_orders: orders }, options.listStatus)
+        if (target.pathname === '/market/actions' && target.searchParams.get('q') === 'QueryMyBuyOrders') {
+            const [start, count, descriptions] = JSON.parse(target.searchParams.get('qp'))
+            assert.equal(request.headers['x-valve-request-type'], 'queryAction')
+            assert.equal(descriptions, true)
+            listRequests.push({ start, count })
+            return options.onList ? options.onList(start, count, listRequests.length) :
+                response(buyOrdersPage(orders, start, count), options.listStatus)
         }
         if (target.pathname === '/market/actions' && target.searchParams.get('q') === 'QueryUserBillingInfo') {
             assert.equal(target.searchParams.get('qp'), '[]')
@@ -180,7 +194,7 @@ function scanner(options = {}) {
             close: () => { tabs.delete(id); removed.emit(id) } }
     }
 
-    return { local, session, writes, items, pages, posts, delays, openTab, tab: openTab(1),
+    return { local, session, writes, items, pages, listRequests, posts, delays, openTab, tab: openTab(1),
         expire: (delay) => {
             const timer = [...timers.values()].find((entry) => entry.delay === delay)
             assert.ok(timer, 'No pending timeout of ' + delay)
@@ -565,7 +579,11 @@ test('Stop keeps both the last complete report and every row checked in this run
 })
 
 test('629 flagged orders persist in batches with a complete live table after every checked order', async () => {
-    const s = scanner({ orders: Array.from({ length: 629 }, (_, i) => order(i + 1)) })
+    const orders = Array.from({ length: 629 }, (_, i) => order(i + 1))
+    const s = scanner({ orders, onItem: () => {
+        assert.equal(s.listRequests.length, 25, 'All order pages must load before price reads')
+        return bookReply()
+    } })
     await s.tab.start()
     await s.finished()
     let rows = [], tail = [], fullWrites = 0
@@ -582,4 +600,63 @@ test('629 flagged orders persist in batches with a complete live table after eve
     assert.equal(tail.length, 0)
     assert.equal(s.local.scanLastCompletedSORS.rows.length, 629)
     assert.equal(s.local.scanLastCompletedSORS.rows[628][1], 'Item 629')
+    assert.deepEqual(s.listRequests, [
+        { start: 0, count: 50 },
+        ...Array.from({ length: 24 }, (_, i) => ({ start: 50 + i * 25, count: 25 }))
+    ])
+    assert.deepEqual(s.items, orders.map(({ hash_name }) => hash_name))
+    assert.equal(s.local.scanStatusSORS.orderLoadWarning, null)
+})
+
+test('a changing buy-order count scans the loaded list once and retains a warning', async () => {
+    const orders = Array.from({ length: 51 }, (_, i) => order(i + 1))
+    const s = scanner({ orders,
+        onList: (start, count, request) => response(buyOrdersPage(orders, start, count, request === 1 ? 52 : 51)),
+        onItem: () => {
+            assert.equal(s.listRequests.length, 2, 'The loaded list must be used without restarting pagination')
+            return bookReply()
+        }
+    })
+    await s.tab.start()
+    await s.finished()
+    assert.deepEqual(s.listRequests, [
+        { start: 0, count: 50 }, { start: 50, count: 25 }
+    ])
+    assert.equal(s.local.scanStatusSORS.phase, 'completed')
+    assert.equal(s.local.scanStatusSORS.checked, 51)
+    assert.deepEqual(s.items, orders.map(({ hash_name }) => hash_name))
+    assert.deepEqual(s.posts, [])
+    const warning = 'Steam returned inconsistent buy order pages. Loaded 51 buy orders.'
+    assert.equal(s.local.scanStatusSORS.orderLoadWarning, warning)
+    assert.equal(s.local.scanLastCompletedSORS.orderLoadWarning, warning)
+    assert.equal(s.local.scanErrorSORS, true)
+})
+
+test('an incomplete list warns and scans only loaded orders with the existing automatic cancellation rule', async () => {
+    const orders = Array.from({ length: 60 }, (_, i) => order(i + 1))
+    const s = scanner({ orders, initial: { cancelFirstOrdersSORS: true, cancelHighOrdersSORS: true },
+        onList: (start, count) => {
+            const data = buyOrdersPage(orders, start, count)
+            if (start) {
+                data.data.rgBuyOrders = []
+                data.data.bMore = false
+            }
+            return response(data)
+        }
+    })
+    await s.tab.start()
+    await s.finished()
+    assert.deepEqual(s.listRequests, [
+        { start: 0, count: 50 }, { start: 50, count: 25 }
+    ])
+    assert.equal(s.local.scanStatusSORS.phase, 'completed')
+    assert.equal(s.local.scanStatusSORS.total, 50)
+    assert.equal(s.local.scanStatusSORS.checked, 50)
+    assert.deepEqual(s.items, orders.slice(0, 50).map(({ hash_name }) => hash_name))
+    assert.deepEqual(s.pages, [])
+    assert.deepEqual(s.posts.map(post => post.id), orders.slice(0, 50).map(({ buy_orderid }) => buy_orderid))
+    const warning = 'Loaded 50 buy orders. Steam reported 60.'
+    assert.equal(s.local.scanStatusSORS.orderLoadWarning, warning)
+    assert.equal(s.local.scanLastCompletedSORS.orderLoadWarning, warning)
+    assert.equal(s.local.scanErrorSORS, true)
 })

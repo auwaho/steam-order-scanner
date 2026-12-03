@@ -98,7 +98,8 @@ async function finishInterrupted(owner, phase, error) {
         }
         await chrome.storage.local.set({
             scanStatusSORS: { ...status, phase, error, retryAt: null, finishedAt: Date.now() },
-            scanErrorSORS: phase === 'error' || !!(status.skipped || status.withoutSalePrice || status.failedCancellations)
+            scanErrorSORS: phase === 'error' ||
+                !!(status.orderLoadWarning || status.skipped || status.withoutSalePrice || status.failedCancellations)
         })
     }
     await chrome.storage.session.remove(ownerKey)

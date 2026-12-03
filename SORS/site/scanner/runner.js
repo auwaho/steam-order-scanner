@@ -137,7 +137,7 @@
     }
 
     function hasIssues() {
-        return !!(status.skipped || status.withoutSalePrice || status.failedCancellations)
+        return !!(status.orderLoadWarning || status.skipped || status.withoutSalePrice || status.failedCancellations)
     }
 
     function recordIssue(category, itemName, error) {
@@ -152,13 +152,16 @@
     }
 
     async function scanOrders() {
-        const { orders, wallet } = await accountMarket.getBuyOrders(signal)
+        const { orders, wallet, warning } = await accountMarket.getBuyOrders(signal)
         signal.throwIfAborted()
         if (orders.length && !wallet) throw new Error('Steam wallet settings could not be loaded.')
 
         const table = []
         const format = wallet ? getCurrencyPrefixSuffix(wallet.wallet_currency) : ['', '']
-        await publish({ phase: 'scanning', total: orders.length, flagged: 0 }, { scanPrefSuffSORS: format })
+        await publish({ phase: 'scanning', total: orders.length, flagged: 0, orderLoadWarning: warning }, {
+            scanPrefSuffSORS: format,
+            scanErrorSORS: Boolean(warning)
+        })
         console.log(`Steam Order Scanner: scanning ${orders.length} buy orders.`)
 
         for (const [i, order] of orders.entries()) {
@@ -195,7 +198,7 @@
             }
         }
 
-        return { rows: table, currencyAffixes: format }
+        return { rows: table, currencyAffixes: format, ...(warning ? { orderLoadWarning: warning } : {}) }
     }
 
     async function retryPriceRead(load, { repeat = false } = {}) {

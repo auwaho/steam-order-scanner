@@ -20,57 +20,92 @@ var SORSAccountMarketData = (() => {
     }
 
     async function getBuyOrders(signal) {
-        const response = await fetch('/market/mylistings/?norender=1', {
-            redirect: 'error',
-            cache: 'no-store',
-            signal
-        })
-        if (!response.ok) {
-            throw Object.assign(new Error(`Steam request failed (${response.status}): buy orders`), { status: response.status })
-        }
-        const data = await response.json()
-        if ((data?.success !== true && data?.success !== 1) || !Array.isArray(data.buy_orders)) {
-            throw new Error('Steam did not return your buy orders. Make sure you are signed in.')
-        }
+        const { orders, warning } = await readBuyOrders(signal)
+        signal?.throwIfAborted()
+        const wallet = orders.length ? await waitForRead(getMarketWallet(), signal) : null
+        signal?.throwIfAborted()
+        return { orders, total: orders.length, wallet, warning }
+    }
 
+    async function readBuyOrders(signal) {
         const orders = new Map()
-        for (const source of data.buy_orders) {
-            const order = {
-                ...source,
-                appid: Number(source?.appid),
-                price: Number(source?.price),
-                wallet_currency: Number(source?.wallet_currency),
-                quantity: Number(source?.quantity),
-                quantity_remaining: Number(source?.quantity_remaining)
+        let reportedTotal
+        let start = 0
+        let inconsistent = false
+        while (true) {
+            signal?.throwIfAborted()
+            const count = start === 0 ? 50 : 25
+            const page = await queryAction(actionPath, 'QueryMyBuyOrders', [start, count, true], signal)
+            signal?.throwIfAborted()
+            if (page?.eResult !== 1 || !Array.isArray(page.rgBuyOrders)) {
+                throw new Error('Steam did not return your buy orders. Make sure you are signed in.')
             }
-            if (
-                typeof order.buy_orderid !== 'string' || !/^\d+$/.test(order.buy_orderid) ||
-                orders.has(order.buy_orderid) || !Number.isSafeInteger(order.appid) || order.appid <= 0 ||
-                typeof order.hash_name !== 'string' || !order.hash_name ||
-                !Number.isSafeInteger(order.price) || order.price <= 0 ||
-                !Number.isSafeInteger(order.wallet_currency) || order.wallet_currency <= 0 ||
-                !Number.isSafeInteger(order.quantity) || !Number.isSafeInteger(order.quantity_remaining) ||
-                order.quantity_remaining < 1 || order.quantity_remaining > order.quantity
-            ) {
-                throw new Error('Steam returned incomplete or duplicate buy orders.')
+            const { rgBuyOrders, cTotalBuyOrders, bMore } = page
+            if (!Number.isSafeInteger(cTotalBuyOrders) || cTotalBuyOrders < 0 || typeof bMore !== 'boolean') {
+                throw new Error('Steam returned invalid buy order pagination data.')
             }
-            if (source.description && typeof source.description === 'object' && !Array.isArray(source.description)) {
-                order.description = { ...source.description }
-                const commodity = source.description.commodity
-                if (commodity === true || commodity === 1 || commodity === '1') order.description.commodity = true
-                else if (commodity === false || commodity === 0 || commodity === '0') order.description.commodity = false
-                else delete order.description.commodity
-            } else {
-                delete order.description
+            if (reportedTotal !== undefined && reportedTotal !== cTotalBuyOrders) inconsistent = true
+            reportedTotal = cTotalBuyOrders
+
+            const previousSize = orders.size
+            for (const row of rgBuyOrders) {
+                const order = normalizeBuyOrder(row)
+                if (orders.has(order.buy_orderid)) inconsistent = true
+                orders.set(order.buy_orderid, order)
             }
-            orders.set(order.buy_orderid, order)
+
+            // Steam's offset counts every returned row, including duplicates.
+            start += rgBuyOrders.length
+            if (!bMore) break
+            if (start >= reportedTotal) inconsistent = true
+            if (orders.size === previousSize) {
+                inconsistent = true
+                break
+            }
         }
 
-        const result = [...orders.values()]
-        signal?.throwIfAborted()
-        const wallet = result.length ? await waitForRead(getMarketWallet(), signal) : null
-        signal?.throwIfAborted()
-        return { orders: result, total: result.length, wallet }
+        const orderLabel = orders.size === 1 ? 'buy order' : 'buy orders'
+        let warning = null
+        if (orders.size !== reportedTotal) {
+            warning = `Loaded ${orders.size} ${orderLabel}. Steam reported ${reportedTotal}.`
+        } else if (inconsistent) {
+            warning = `Steam returned inconsistent buy order pages. Loaded ${orders.size} ${orderLabel}.`
+        }
+        return { orders: [...orders.values()], warning }
+    }
+
+    function normalizeBuyOrder(row) {
+        const source = row?.order
+        const order = {
+            ...source,
+            appid: Number(source?.appid),
+            price: Number(source?.price),
+            wallet_currency: Number(source?.wallet_currency),
+            quantity: Number(source?.quantity),
+            quantity_remaining: Number(source?.quantity_remaining)
+        }
+        if (
+            typeof order.buy_orderid !== 'string' || !/^\d+$/.test(order.buy_orderid) ||
+            !Number.isSafeInteger(order.appid) || order.appid <= 0 ||
+            typeof order.hash_name !== 'string' || !order.hash_name ||
+            !Number.isSafeInteger(order.price) || order.price <= 0 ||
+            !Number.isSafeInteger(order.wallet_currency) || order.wallet_currency <= 0 ||
+            !Number.isSafeInteger(order.quantity) || !Number.isSafeInteger(order.quantity_remaining) ||
+            order.quantity_remaining < 1 || order.quantity_remaining > order.quantity
+        ) {
+            throw new Error('Steam returned incomplete buy order data.')
+        }
+        const description = row.description
+        if (description && typeof description === 'object' && !Array.isArray(description)) {
+            order.description = { ...description }
+            const commodity = description.commodity
+            if (commodity === true || commodity === 1 || commodity === '1') order.description.commodity = true
+            else if (commodity === false || commodity === 0 || commodity === '0') order.description.commodity = false
+            else delete order.description.commodity
+        } else {
+            delete order.description
+        }
+        return order
     }
 
     function getMarketWallet() {

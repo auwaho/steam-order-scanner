@@ -293,6 +293,7 @@ function currentReport() {
         canSwitch,
         entries: showSaved ? saved.rows : live,
         affixes: showSaved ? saved.currencyAffixes : reportState.scanPrefSuffSORS,
+        orderLoadWarning: showSaved ? saved.orderLoadWarning : status?.orderLoadWarning,
         key: showSaved ? `saved:${saved.runId ?? saved.finishedAt}` : `live:${status?.runId ?? ''}`
     }
 }
@@ -381,7 +382,8 @@ function render() {
     countLine.textContent = counts.join(' · ')
     countLine.title = countLine.textContent
     const issue = document.getElementById('scanIssue')
-    issue.textContent = status?.error || status?.recentIssues?.at(-1) || ''
+    const issueText = [...new Set([view.orderLoadWarning, status?.error || status?.recentIssues?.at(-1)].filter(Boolean))].join(' ')
+    if (issue.textContent !== issueText) issue.textContent = issueText
     issue.title = issue.textContent
     issue.hidden = !issue.textContent
 
