@@ -152,9 +152,12 @@
     }
 
     async function scanOrders() {
-        const { orders, wallet, warning } = await accountMarket.getBuyOrders(signal)
+        globalThis.SORSBuyOrders?.setScanData(undefined)
+        const data = await accountMarket.getBuyOrders(signal)
         signal.throwIfAborted()
+        const { orders, wallet, warning } = data
         if (orders.length && !wallet) throw new Error('Steam wallet settings could not be loaded.')
+        globalThis.SORSBuyOrders?.setScanData(data)
 
         const table = []
         const format = wallet ? getCurrencyPrefixSuffix(wallet.wallet_currency) : ['', '']
@@ -290,6 +293,7 @@
     }
 
     async function cancelOnce(order) {
+        globalThis.SORSBuyOrders?.invalidateOrder(order.buy_orderid)
         try {
             await withDeadline(cancelTimeout, 'Steam did not confirm the cancellation within 30 seconds.',
                 (requestSignal) => accountMarket.cancelBuyOrder(order.buy_orderid, requestSignal))

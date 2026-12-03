@@ -425,3 +425,76 @@ test('the shared formatter uses Steam currency separators and whole-unit display
     assert.equal(context.formatSteamMoney(123400, 8), '¥ 1,234')
     assert.equal(context.formatSteamMoney(12345, 8), '¥ 123.45')
 })
+
+test('buy-order annotations never reload the account on mount, row changes, or remount', async () => {
+    let listRequests = 0
+    let renders = 0
+    let disposed = 0
+    const observers = []
+    const frames = new Map()
+    const emptyAccount = { orders: [], wallet: null }
+    const disposePanel = () => { disposed++ }
+    const context = vm.createContext({
+        AbortController,
+        SORSScanPanel: { mount: () => disposePanel },
+        SORSAccountMarketData: { getBuyOrders: async () => { listRequests++; return emptyAccount } },
+        document: { body: {}, querySelectorAll: (selector) => {
+            if (selector.includes('nameblock')) renders++
+            return []
+        } },
+        MutationObserver: class {
+            constructor(callback) { observers.push(callback) }
+            observe() {}
+            disconnect() {}
+        },
+        requestAnimationFrame: (callback) => { const id = Symbol(); frames.set(id, callback); return id },
+        cancelAnimationFrame: (id) => frames.delete(id)
+    })
+    const filename = path.join(__dirname, '../SORS/site/market/buy-orders.js')
+    vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename })
+    const flush = () => {
+        for (const [id, callback] of frames) {
+            frames.delete(id)
+            callback()
+        }
+    }
+    const rowChanged = [{ type: 'childList', target: {}, removedNodes: [],
+        addedNodes: [{ nodeType: 1, hasAttribute: () => false }] }]
+    const nativeCancellation = [{ type: 'attributes', target: {
+        matches: () => true, parentElement: { style: { getPropertyValue: () => 'modify' } }
+    } }]
+
+    let dispose = context.SORSBuyOrders.refresh()
+    await new Promise(setImmediate)
+    observers[0](rowChanged)
+    flush()
+    assert.equal(listRequests, 0)
+    assert.equal(renders, 0)
+
+    context.SORSBuyOrders.setScanData(emptyAccount)
+    flush()
+    assert.equal(renders, 1)
+    observers[0](rowChanged)
+    flush()
+    assert.equal(renders, 2)
+    observers[0](nativeCancellation)
+    flush()
+    assert.equal(listRequests, 0)
+    assert.equal(renders, 2)
+
+    context.SORSBuyOrders.setScanData(emptyAccount)
+    flush()
+    dispose()
+    const previousRenders = renders
+    context.SORSBuyOrders.setScanData(emptyAccount)
+    flush()
+    assert.equal(renders, previousRenders)
+    dispose = context.SORSBuyOrders.refresh()
+    observers[1](rowChanged)
+    flush()
+    await new Promise(setImmediate)
+    assert.equal(listRequests, 0)
+    assert.equal(renders, previousRenders)
+    dispose()
+    assert.equal(disposed, 2)
+})

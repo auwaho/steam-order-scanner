@@ -9,6 +9,7 @@ var SORSBuyOrders = (() => {
     const priceTarget = 'data-sors-buy-price'
     const panelId = 'sors-scan-panel'
     let tooltipId = 0
+    let annotations
 
     function getColumn(element) {
         return element.style.getPropertyValue(gridColumn).trim()
@@ -220,11 +221,8 @@ var SORSBuyOrders = (() => {
     }
 
     function refresh() {
-        const controller = new AbortController()
         let active = true
         let data
-        let pending = false
-        let refetch = false
         let frame
         const fees = new Map()
         const failedFees = new Set()
@@ -270,63 +268,61 @@ var SORSBuyOrders = (() => {
             return fees.get(key)
         }
 
-        async function loadOrders() {
-            if (!active) return
-            if (pending) {
-                refetch = true
-                return
-            }
-            pending = true
+        function setScanData(nextData) {
+            data = nextData
+            clearRowAnnotations()
             for (const key of failedFees) fees.delete(key)
             failedFees.clear()
-            panel.setSummary(undefined)
-            try {
-                data = await SORSAccountMarketData.getBuyOrders(controller.signal)
-                if (active) {
-                    panel.setSummary(data)
-                    scheduleRender()
-                }
-            } catch (error) {
-                if (active) {
-                    data = undefined
-                    clearRowAnnotations()
-                    panel.setSummary(null)
-                    console.warn('SORS could not load the buy-order summary', error)
-                }
-            } finally {
-                pending = false
-                if (refetch) {
-                    refetch = false
-                    loadOrders()
-                }
-            }
+            scheduleRender()
         }
 
-        const panel = SORSScanPanel.mount({ onRefresh: loadOrders })
+        function invalidateOrder(id) {
+            if (!data) return
+            // Keep the scanner's snapshot intact while hiding a cancellation's stale row.
+            data = { ...data, orders: data.orders.filter((order) => order.buy_orderid !== id) }
+            scheduleRender()
+        }
+
+        const mountedAnnotations = { setScanData, invalidateOrder }
+        annotations = mountedAnnotations
+        const disposePanel = SORSScanPanel.mount()
         const observer = new MutationObserver((records) => {
+            if (!data) return
             if (records.some(({ type, target }) => type === 'attributes' && target.matches('button:disabled') &&
                 target.parentElement && getColumn(target.parentElement) === 'modify')) {
-                loadOrders()
+                // Native edits can invalidate the loaded snapshot. Only a new scan reloads it.
+                setScanData(undefined)
             }
             if (records.some(({ type, target, addedNodes, removedNodes }) => {
+                const element = target.nodeType === 3 ? target.parentElement : target
+                if (element?.closest?.(`[${enhancement}], #${panelId}`)) return false
+                const cell = element?.closest?.('[style*="--grid-column"]')
+                const valueChanged = cell && ['bid', 'quantity'].includes(getColumn(cell))
+                if (type === 'characterData') return valueChanged
                 if (type !== 'childList') return false
-                if (target.closest?.(`[${enhancement}], #${panelId}`)) return false
                 return [...addedNodes, ...removedNodes].some((node) =>
-                    node.nodeType === 1 && !node.hasAttribute(enhancement) && node.id !== panelId)
+                    node.nodeType === 3 ? valueChanged :
+                        node.nodeType === 1 && !node.hasAttribute(enhancement) && node.id !== panelId)
             })) scheduleRender()
         })
-        observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['disabled'] })
-        loadOrders()
+        observer.observe(document.body, {
+            subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['disabled']
+        })
 
         return () => {
             active = false
-            controller.abort()
+            if (annotations === mountedAnnotations) annotations = undefined
+            data = undefined
             observer.disconnect()
             if (frame !== undefined) cancelAnimationFrame(frame)
-            panel.dispose()
+            disposePanel()
             clearRowAnnotations()
         }
     }
 
-    return { refresh }
+    return {
+        refresh,
+        setScanData(data) { annotations?.setScanData(data) },
+        invalidateOrder(id) { annotations?.invalidateOrder(id) }
+    }
 })()

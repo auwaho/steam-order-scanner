@@ -83,6 +83,8 @@ function scanner(options = {}) {
     const items = []
     const pages = []
     const listRequests = []
+    const accounts = []
+    const scanData = []
     const session = {}
     const local = { accountWideScanSettingsSORS: true, delayPerOrderSORS: 0, ...options.initial }
     const orders = options.orders || [order(1)]
@@ -186,15 +188,24 @@ function scanner(options = {}) {
         const send = (msg, sender) => deliver(workerMessages, msg, { tab: { id, url: base }, url: base, frameId: 0, ...sender })
         const context = vm.createContext({ URL, Date: Clock, AbortController, console: quiet, fetch, setTimeout: timed,
             clearTimeout: (key) => timers.delete(key), location: new URL(base), window: { addEventListener() {} },
+            ...(options.shareScanData ? { SORSBuyOrders: {
+                setScanData: (data) => scanData.push(data), invalidateOrder() {}
+            } } : {}),
             chrome: { storage, runtime: { onMessage: listener, sendMessage: send } } })
         for (const file of ['market/steam-currency.js', 'market/account-market-data.js', 'scanner/item-prices.js', 'scanner/runner.js']) {
             load(context, 'site/' + file)
+        }
+        const getBuyOrders = context.SORSAccountMarketData.getBuyOrders
+        context.SORSAccountMarketData.getBuyOrders = async (signal) => {
+            const data = await getBuyOrders(signal)
+            accounts.push(data)
+            return data
         }
         return { start: (sender) => send({ type: 'sors-scan-start' }, sender), stop: () => send({ type: 'sors-scan-stop' }),
             close: () => { tabs.delete(id); removed.emit(id) } }
     }
 
-    return { local, session, writes, items, pages, listRequests, posts, delays, openTab, tab: openTab(1),
+    return { local, session, writes, items, pages, listRequests, accounts, scanData, posts, delays, openTab, tab: openTab(1),
         expire: (delay) => {
             const timer = [...timers.values()].find((entry) => entry.delay === delay)
             assert.ok(timer, 'No pending timeout of ' + delay)
@@ -203,6 +214,24 @@ function scanner(options = {}) {
         finished: () => until(() => !session.scanOwner && !!local.scanStatusSORS?.finishedAt)
     }
 }
+
+test('opening Buy Orders is idle; each Start shares its one loaded account snapshot with row annotations', async () => {
+    const s = scanner({ shareScanData: true })
+    await new Promise(setImmediate)
+    assert.deepEqual(s.listRequests, [])
+    assert.deepEqual(s.scanData, [])
+
+    for (let run = 1; run <= 2; run++) {
+        assert.equal((await s.tab.start()).ok, true)
+        await s.finished()
+        assert.equal(s.listRequests.length, run)
+        assert.equal(s.accounts.length, run)
+        assert.equal(s.scanData.length, run * 2)
+        assert.equal(s.scanData[run * 2 - 2], undefined)
+        assert.equal(s.scanData[run * 2 - 1], s.accounts[run - 1])
+        assert.equal(s.local.scanStatusSORS.phase, 'completed')
+    }
+})
 
 test('Start uses the current Buy Orders tab after an in-page Steam navigation', async () => {
     const s = scanner()

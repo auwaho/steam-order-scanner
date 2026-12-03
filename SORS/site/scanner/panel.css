@@ -127,38 +127,19 @@
     cursor: default;
 }
 
-#sors-scan-panel .sors-scan-summary,
-#sors-scan-panel .sors-scan-progress-line,
+#sors-scan-panel .sors-scan-status-line,
+#sors-scan-panel .sors-scan-status-details,
 #sors-scan-panel .sors-scan-current {
     display: flex;
     flex-wrap: wrap;
-    justify-content: space-between;
     align-items: baseline;
     gap: 4px 14px;
     line-height: 1.5;
 }
 
-#sors-scan-panel .sors-scan-totals {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 4px 14px;
-    color: #9fbbce;
-    font-variant-numeric: tabular-nums;
-    overflow-wrap: anywhere;
-}
-
-#sors-scan-panel .sors-scan-refresh {
-    padding: 0;
-    background: transparent;
-    color: #9fbbce;
-    font-size: 12px;
-    text-decoration: underline;
-    text-underline-offset: 2px;
-}
-
-#sors-scan-panel .sors-scan-refresh:hover {
-    color: #dce8f0;
+#sors-scan-panel .sors-scan-status-details {
+    min-width: 0;
+    column-gap: 8px;
 }
 
 #sors-scan-panel .sors-scan-body {
@@ -176,7 +157,6 @@
 }
 
 #sors-scan-panel .sors-scan-count {
-    margin-inline-start: auto;
     color: #9fbbce;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
@@ -251,7 +231,6 @@
     padding-left: 18px;
 }
 
-#sors-scan-panel .sors-scan-summary-error,
 #sors-scan-panel .sors-scan-cancellation-notice.is-enabled {
     color: #e4b98c;
 }

@@ -23,25 +23,23 @@ var SORSScanPanel = (() => {
         return element
     }
 
-    function mount({ onRefresh }) {
+    function mount() {
         const controller = new AbortController()
         const { signal } = controller
         let active = true
         let status
-        let summary
-        let summaryError
-        let summaryWarning
-        let summaryLoading = false
+        let lastCompletedAt
         let actionError
         let pendingAction
-        let collapsed = false
+        let collapsePreference
+        let startedHere = false
         let cancelHighOrders = false
         let cancelFirstOrders = false
         let receivedStatus = false
+        let receivedEndTime = false
         let receivedCollapse = false
         let receivedCancelHigh = false
         let receivedCancelFirst = false
-        let refreshedRun
         let frame
         let retryTimer
 
@@ -73,24 +71,18 @@ var SORSScanPanel = (() => {
         controls.append(report, start, stop)
         header.append(heading, controls)
 
-        const summaryLine = createElement('div', 'sors-scan-summary')
-        const totalsLine = createElement('div', 'sors-scan-totals')
-        const summaryText = createElement('span')
-        summaryText.setAttribute('aria-live', 'polite')
-        const refresh = createElement('button', 'sors-scan-refresh', 'Refresh')
-        refresh.type = 'button'
-        refresh.setAttribute('aria-label', 'Refresh buy order totals')
-        const cancellationNotice = createElement('span', 'sors-scan-cancellation-notice')
-        totalsLine.append(summaryText, refresh)
-        summaryLine.append(totalsLine, cancellationNotice)
-
-        const body = createElement('div', 'sors-scan-body')
-        body.id = `${panelId}-body`
-        const progressLine = createElement('div', 'sors-scan-progress-line')
+        const statusLine = createElement('div', 'sors-scan-status-line')
+        const statusDetails = createElement('div', 'sors-scan-status-details')
         const phaseText = createElement('span', 'sors-scan-phase')
         phaseText.setAttribute('role', 'status')
         const countText = createElement('span', 'sors-scan-count')
-        progressLine.append(phaseText, countText)
+        const lastCompletedText = createElement('span', 'sors-scan-muted sors-scan-last-completed')
+        const cancellationNotice = createElement('span', 'sors-scan-cancellation-notice')
+        statusDetails.append(phaseText, countText, lastCompletedText)
+        statusLine.append(statusDetails, cancellationNotice)
+
+        const body = createElement('div', 'sors-scan-body')
+        body.id = `${panelId}-body`
         const progress = createElement('progress', 'sors-scan-progress')
         progress.max = 1
         progress.value = 0
@@ -108,7 +100,7 @@ var SORSScanPanel = (() => {
         latestError.setAttribute('role', 'status')
         const issueList = createElement('ul')
         issues.append(latestError, issueList)
-        body.append(summaryLine, progressLine, progress, currentItem, results, issues)
+        body.append(statusLine, progress, currentItem, results, issues)
         panel.append(header, body)
 
         function ensureMounted() {
@@ -118,30 +110,32 @@ var SORSScanPanel = (() => {
             if (panel.previousElementSibling !== nav) nav.after(panel)
         }
 
+        function isCollapsed() {
+            return collapsePreference ?? !startedHere
+        }
+
         function render() {
             if (!active) return
+            const collapsed = isCollapsed()
             const phase = status?.phase
             const busy = activePhases.has(phase)
-            const orderWarning = (!busy && summaryWarning) || status?.orderLoadWarning || ''
+            const orderWarning = status?.orderLoadWarning
             const checked = Math.max(0, Number(status?.checked) || 0)
             const total = Math.max(0, Number(status?.total) || 0)
             const count = total || phase === 'completed' ? `${checked} / ${total}` : ''
             const label = phaseLabels[phase] || ''
+            const lastCompleted = !phase && lastCompletedAt && lastCompletedAt !== 'N/A'
+                ? `Last completed scan · ${lastCompletedAt}` : ''
             const retryAt = Number(status?.retryAt)
             const seconds = phase === 'retrying' && Number.isFinite(retryAt) ? Math.ceil((retryAt - Date.now()) / 1000) : 0
             const retryTime = seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : seconds > 0 ? `${seconds}s` : ''
             const autoCancel = cancelHighOrders || cancelFirstOrders
             if (collapsed) {
-                const statusText = retryTime ? `Retrying in ${retryTime}` : label
+                const statusText = retryTime ? `Retrying in ${retryTime}` : label || lastCompleted
                 const shortStatus = statusText ? [statusText] : []
                 if (count) shortStatus.push(count)
-                if (summary) {
-                    if (!count || summary.count !== total) shortStatus.push(`${summary.count} ${summary.orderLabel}`)
-                    if (summary.committed) shortStatus.push(`${summary.committed} committed`)
-                }
                 if (autoCancel) shortStatus.push('Auto-cancel on')
-                const failure = actionError || (phase === 'error' && status.error) ||
-                    (summaryError && 'Buy order totals unavailable')
+                const failure = actionError || (phase === 'error' && status.error)
                 if (failure) shortStatus.push(failure)
                 if (orderWarning && orderWarning !== failure) shortStatus.push(orderWarning)
                 compactStatus.textContent = shortStatus.join(' · ')
@@ -150,7 +144,10 @@ var SORSScanPanel = (() => {
             }
             panel.dataset.phase = phase || 'idle'
             compactStatus.hidden = !collapsed || !compactStatus.textContent
-            progressLine.hidden = !phase
+            statusDetails.hidden = !phase && !lastCompleted
+            if (lastCompletedText.textContent !== lastCompleted) lastCompletedText.textContent = lastCompleted
+            lastCompletedText.hidden = !lastCompleted
+            phaseText.hidden = !phase
             if (phaseText.textContent !== label) phaseText.textContent = label
             countText.textContent = count ? `${count} checked` : ''
             countText.hidden = !count
@@ -163,12 +160,10 @@ var SORSScanPanel = (() => {
             toggle.title = collapsed ? 'Expand scanner' : 'Collapse scanner'
             start.hidden = busy
             stop.hidden = !busy
-            start.disabled = !!pendingAction || summaryLoading
+            start.disabled = !!pendingAction
             stop.disabled = !!pendingAction || phase === 'stopping'
-            refresh.disabled = summaryLoading || busy || !!pendingAction
             cancellationNotice.classList.toggle('is-enabled', autoCancel)
             cancellationNotice.textContent = autoCancel ? 'Auto-cancel on for all buy orders' : 'Auto-cancel off'
-            refresh.textContent = summaryLoading ? 'Refreshing…' : 'Refresh'
 
             const itemName = status?.itemName
             const appId = Number(status?.itemAppId)
@@ -203,34 +198,6 @@ var SORSScanPanel = (() => {
             if (retryTime) retryTimer = setTimeout(render, 1000)
         }
 
-        function setSummary(data) {
-            summaryLoading = data === undefined
-            summaryError = data === null ? 'Buy order totals unavailable. Refresh to try again.' : undefined
-            if (data !== undefined) summaryWarning = data?.warning
-            if (data === null) summary = undefined
-            if (data) {
-                const totals = new Map()
-                for (const order of data.orders) {
-                    const currency = Number(order.wallet_currency)
-                    const amount = Number(order.price) * Number(order.quantity_remaining)
-                    totals.set(currency, (totals.get(currency) || 0) + amount)
-                }
-                const committed = [...totals].map(([currency, amount]) => formatSteamMoney(amount, currency)).join(' + ')
-                const count = data.total ?? data.orders.length
-                summary = { count, committed, orderLabel: count === 1 ? 'buy order' : 'buy orders' }
-            }
-            if (summary) {
-                const parts = [createElement('strong', null, String(summary.count)), ` ${summary.orderLabel}`]
-                if (summary.committed) parts.push(' · ', createElement('strong', null, summary.committed), ' committed')
-                summaryText.replaceChildren(...parts)
-            } else {
-                summaryText.textContent = summaryLoading ? 'Loading buy order totals…' :
-                    summaryError || 'Buy order totals unavailable'
-            }
-            totalsLine.classList.toggle('sors-scan-summary-error', !!summaryError)
-            render()
-        }
-
         async function sendAction(type) {
             if (pendingAction) return
             pendingAction = type
@@ -240,6 +207,7 @@ var SORSScanPanel = (() => {
                 const response = await chrome.runtime.sendMessage({ type })
                 if (response?.error) throw new Error(response.error)
                 if (response?.ok === false) throw new Error('The scanner could not complete this action.')
+                if (type === 'sors-scan-start' && response?.ok) startedHere = true
             } catch (error) {
                 actionError = error?.message || 'The scanner could not complete this action.'
             } finally {
@@ -252,7 +220,7 @@ var SORSScanPanel = (() => {
             if (namespace !== 'local') return
             if (changes.scanPanelCollapsedSORS) {
                 receivedCollapse = true
-                collapsed = !!changes.scanPanelCollapsedSORS.newValue
+                collapsePreference = changes.scanPanelCollapsedSORS.newValue
             }
             if (changes.cancelHighOrdersSORS) {
                 receivedCancelHigh = true
@@ -262,41 +230,38 @@ var SORSScanPanel = (() => {
                 receivedCancelFirst = true
                 cancelFirstOrders = !!changes.cancelFirstOrdersSORS.newValue
             }
+            if (changes.scanEndTimeSORS) {
+                receivedEndTime = true
+                lastCompletedAt = changes.scanEndTimeSORS.newValue
+            }
             if (changes.scanStatusSORS) {
                 receivedStatus = true
-                const previousPhase = status?.phase
-                const previousRun = status?.runId
                 status = changes.scanStatusSORS.newValue
-                if (status?.runId !== previousRun) summaryWarning = undefined
-                const run = status?.runId || status?.startedAt
-                if (activePhases.has(previousPhase) && !activePhases.has(status?.phase) &&
-                    (status?.canceled || status?.failedCancellations) && (!run || refreshedRun !== run)) {
-                    refreshedRun = run
-                    onRefresh()
-                }
             }
-            if (changes.scanPanelCollapsedSORS || changes.scanStatusSORS ||
+            if (changes.scanPanelCollapsedSORS || changes.scanStatusSORS || changes.scanEndTimeSORS ||
                 changes.cancelHighOrdersSORS || changes.cancelFirstOrdersSORS) render()
         }
 
         toggle.addEventListener('click', () => {
-            collapsed = !collapsed
+            collapsePreference = !isCollapsed()
+            receivedCollapse = true
             render()
-            chrome.storage.local.set({ scanPanelCollapsedSORS: collapsed })
+            chrome.storage.local.set({ scanPanelCollapsedSORS: collapsePreference })
         }, { signal })
         header.addEventListener('click', (event) => {
             if (!event.target.closest('button')) toggle.click()
         }, { signal })
-        refresh.addEventListener('click', onRefresh, { signal })
         start.addEventListener('click', () => sendAction('sors-scan-start'), { signal })
         stop.addEventListener('click', () => sendAction('sors-scan-stop'), { signal })
         report.addEventListener('click', () => sendAction('sors-open-report'), { signal })
         chrome.storage.onChanged.addListener(onStorageChanged)
-        chrome.storage.local.get(['scanStatusSORS', 'scanPanelCollapsedSORS', 'cancelHighOrdersSORS', 'cancelFirstOrdersSORS'], (saved) => {
+        chrome.storage.local.get(['scanStatusSORS', 'scanEndTimeSORS', 'scanPanelCollapsedSORS',
+            'cancelHighOrdersSORS', 'cancelFirstOrdersSORS'], (saved) => {
             if (!active) return
             // Only a scan still in progress needs live controls when the panel opens.
             if (!receivedStatus && activePhases.has(saved.scanStatusSORS?.phase)) status = saved.scanStatusSORS
-            if (!receivedCollapse) collapsed = !!saved.scanPanelCollapsedSORS
+            if (!receivedEndTime) lastCompletedAt = saved.scanEndTimeSORS
+            if (!receivedCollapse) collapsePreference = saved.scanPanelCollapsedSORS
             if (!receivedCancelHigh) cancelHighOrders = !!saved.cancelHighOrdersSORS
             if (!receivedCancelFirst) cancelFirstOrders = !!saved.cancelFirstOrdersSORS
             render()
@@ -310,7 +275,7 @@ var SORSScanPanel = (() => {
         })
         observer.observe(document.body, { childList: true, subtree: true })
         ensureMounted()
-        setSummary(undefined)
+        render()
 
         function dispose() {
             active = false
@@ -321,7 +286,7 @@ var SORSScanPanel = (() => {
             if (frame !== undefined) cancelAnimationFrame(frame)
             panel.remove()
         }
-        return { setSummary, dispose }
+        return dispose
     }
 
     return { mount }
