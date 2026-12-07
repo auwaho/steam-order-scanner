@@ -250,6 +250,13 @@
                     signal.throwIfAborted()
                     feeError = error
                 }
+                if (fees) {
+                    try {
+                        globalThis.SORSBuyOrders?.setScanFees?.(appId, wallet, fees)
+                    } catch (error) {
+                        console.warn('SORS could not update buy-order annotations', error)
+                    }
+                }
             }
             return evaluateOrder(order, prices, fees, feeError)
         }

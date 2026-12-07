@@ -518,6 +518,54 @@ function getCurrencyPrefixSuffix(currencyId) {
     return ['', separator + currencyData.strSymbol]
 }
 
+// Steam keeps two subunit digits, including for currencies that omit them on whole amounts.
+function parseSteamMarketBid(text, walletCurrency, orderCurrency) {
+    const wallet = RG_CURRENCY_DATA[getCurrencyCodeById(walletCurrency)]
+    if (!wallet || typeof text !== 'string' || (orderCurrency !== undefined && orderCurrency !== walletCurrency)) {
+        return null
+    }
+
+    const label = text.trim().replace(/[\u00a0\u202f]/g, ' ')
+    const symbol = wallet.strSymbol
+    let number
+    // The current Market prefixes euros. The legacy formatter uses a suffix.
+    if ((wallet.bSymbolIsPrefix || wallet.strCode === 'EUR') && label.startsWith(symbol)) {
+        number = label.slice(symbol.length).trim()
+    } else if (!wallet.bSymbolIsPrefix && label.endsWith(symbol)) {
+        number = label.slice(0, -symbol.length).trim()
+    } else {
+        return null
+    }
+
+    function parseAmount(currency) {
+        const parts = number.split(currency.strDecimalSymbol)
+        const [whole, fraction] = parts
+        if (parts.length > 2) return null
+        if (fraction === undefined) {
+            if (!currency.bWholeUnitsOnly) return null
+        } else if (!/^\d{2}$/.test(fraction) || (currency.bWholeUnitsOnly && fraction === '00')) {
+            return null
+        }
+
+        // CHF uses comma grouping on the current Market and space grouping on the legacy page.
+        const separator = currency.strCode === 'CHF' && whole.includes(',') ? ',' : currency.strThousandsSeparator
+        const groups = separator ? whole.split(separator) : [whole]
+        if (!/^(?:0|[1-9]\d*)$/.test(groups[0])) return null
+        if (groups.length > 1 && (groups[0] === '0' || groups[0].length > 3 ||
+            groups.slice(1).some((group) => !/^\d{3}$/.test(group)))) return null
+
+        const amount = Number(groups.join('') + (fraction ?? '00'))
+        return Number.isSafeInteger(amount) && amount > 0 ? amount : null
+    }
+
+    const amount = parseAmount(wallet)
+    if (amount === null || orderCurrency !== undefined) return amount
+    // A non-whole yen amount, for example, renders exactly like a yuan amount.
+    const ambiguous = Object.values(RG_CURRENCY_DATA).some((other) =>
+        other !== wallet && other.strSymbol === symbol && parseAmount(other) !== null)
+    return ambiguous ? null : amount
+}
+
 function formatSteamMoney(amount, currencyId) {
     const currency = Number(currencyId)
     const [prefix, suffix] = getCurrencyPrefixSuffix(currency)

@@ -40,7 +40,7 @@ function buyOrders(currency) {
     return buyOrdersPage([{ order: buyOrder('9007199254741999', currency) }], 1)
 }
 
-function assertBuyOrdersRequest(url, options, start = 0, count = 50) {
+function assertBuyOrdersRequest(url, options, start = 0, count = 100) {
     assert.equal(url.pathname, '/market/actions')
     assert.equal(url.searchParams.get('q'), 'QueryMyBuyOrders')
     assert.deepEqual(JSON.parse(url.searchParams.get('qp')), [start, count, true])
@@ -92,7 +92,7 @@ test('pagination advances by returned rows and preserves exact IDs and variant m
     const market = loadMarketData(async (url, options) => {
         if (url.searchParams.get('q') === 'QueryMyBuyOrders') {
             const start = starts.length ? 40 : 0
-            assertBuyOrdersRequest(url, options, start, starts.length ? 25 : 50)
+            assertBuyOrdersRequest(url, options, start, starts.length ? 25 : 100)
             starts.push(start)
             const page = records.slice(start, start ? records.length : 40)
             return jsonResponse(buyOrdersPage(page, records.length, start === 0))
@@ -130,6 +130,28 @@ test('an empty complete account does not request wallet settings', async () => {
     assert.equal(result.wallet, null)
     assert.equal(result.warning, null)
     assert.equal(requests, 1)
+})
+
+test('current buy-order pages use the reported total and advance by returned rows', async () => {
+    let listRequests = 0
+    const records = Array.from({ length: 53 }, (_, index) => ({ order: buyOrder(String(index + 1)) }))
+    const market = loadMarketData(async (url, options) => {
+        if (url.searchParams.get('q') === 'QueryMyBuyOrders') {
+            const start = listRequests++ === 0 ? 0 : 40
+            assertBuyOrdersRequest(url, options, start, 100)
+            return jsonResponse({ data: {
+                eResult: 1, cTotal: records.length, rgItems: records.slice(start, start ? records.length : 40)
+            } })
+        }
+        assertWalletRequest(url, options)
+        return jsonResponse(wallet(18))
+    })
+
+    const result = await market.getBuyOrders()
+    assert.equal(listRequests, 2)
+    assert.equal(result.total, records.length)
+    assert.equal(result.orders.at(-1).buy_orderid, '53')
+    assert.equal(result.warning, null)
 })
 
 test('duplicate rows are scanned once and pagination advances by every returned row', async () => {
@@ -199,7 +221,7 @@ test('pagination follows Steam’s continuation even after the reported total is
     let listRequests = 0
     const market = loadMarketData(async (url, options) => {
         if (url.searchParams.get('q') === 'QueryMyBuyOrders') {
-            assertBuyOrdersRequest(url, options, listRequests, listRequests ? 25 : 50)
+            assertBuyOrdersRequest(url, options, listRequests, listRequests ? 25 : 100)
             listRequests++
             return jsonResponse(buyOrdersPage([{ order: buyOrder(String(listRequests)) }], 1, listRequests === 1))
         }
@@ -217,7 +239,7 @@ test('a continuation with no new orders stops loading and returns its unique par
     let listRequests = 0
     const market = loadMarketData(async (url, options) => {
         if (url.searchParams.get('q') === 'QueryMyBuyOrders') {
-            assertBuyOrdersRequest(url, options, listRequests, listRequests ? 25 : 50)
+            assertBuyOrdersRequest(url, options, listRequests, listRequests ? 25 : 100)
             listRequests++
             assert.ok(listRequests <= 2)
             return jsonResponse(buyOrdersPage([{ order: buyOrder('1') }], 3, true))
@@ -253,7 +275,7 @@ for (const [name, response] of [
 test('a failed later request remains an error after a valid first page', async () => {
     let requests = 0
     const market = loadMarketData(async (url, options) => {
-        assertBuyOrdersRequest(url, options, requests, requests ? 25 : 50)
+        assertBuyOrdersRequest(url, options, requests, requests ? 25 : 100)
         requests++
         return requests === 1
             ? jsonResponse(buyOrdersPage([{ order: buyOrder('1') }], 2, true))
@@ -302,7 +324,7 @@ test('a new account read refreshes the wallet after an account currency change',
     assert.equal(walletRequests, 2)
 })
 
-test('concurrent readers share only the pending wallet request', { timeout: 2000 }, async () => {
+test('opening Buy Orders and starting a scan share a pending wallet request', { timeout: 2000 }, async () => {
     let finishWallet
     let announceWallet
     let walletRequests = 0
@@ -316,19 +338,39 @@ test('concurrent readers share only the pending wallet request', { timeout: 2000
         return walletResponse
     })
 
-    const first = market.getBuyOrders()
-    const second = market.getBuyOrders()
+    const pageWallet = market.getMarketWallet()
+    const scanAccount = market.getBuyOrders()
     await walletStarted
     await new Promise(setImmediate)
     assert.equal(walletRequests, 1)
 
     finishWallet(jsonResponse(wallet(18)))
-    const accounts = await Promise.all([first, second])
-    assert.equal(accounts[0].wallet.wallet_currency, 18)
-    assert.equal(accounts[1].wallet.wallet_currency, 18)
+    const [page, account] = await Promise.all([pageWallet, scanAccount])
+    assert.equal(page.wallet_currency, 18)
+    assert.equal(page, account.wallet)
 
     await market.getBuyOrders()
     assert.equal(walletRequests, 2)
+})
+
+test('row and scanner fee lookups share an app and currency request', async () => {
+    const requests = []
+    const market = loadMarketData(async (url, options) => {
+        assert.equal(url.searchParams.get('q'), 'QueryFeeStructure')
+        assert.equal(options.headers['x-valve-request-type'], 'queryAction')
+        const [appId, currency] = JSON.parse(url.searchParams.get('qp'))
+        requests.push([appId, currency])
+        const fee = { ecurrency: currency, fee_rate: 0.05, fee_cap: 0 }
+        return jsonResponse({ data: { steam_fee: fee, publisher_fee: fee } })
+    })
+
+    const context = { wallet_currency: 18, floor: 1, increment: 1 }
+    const [row, scan] = await Promise.all([
+        market.getFeeCalculator(730, context), market.getFeeCalculator(730, { ...context })
+    ])
+    assert.equal(row, scan)
+    await market.getFeeCalculator(730, { ...context, wallet_currency: 1 })
+    assert.deepEqual(requests, [[730, 18], [730, 1]])
 })
 
 test('a failed wallet response can recover on the next account read', async () => {
@@ -424,77 +466,4 @@ test('the shared formatter uses Steam currency separators and whole-unit display
     assert.equal(context.formatSteamMoney(123456, 3), '1 234,56€')
     assert.equal(context.formatSteamMoney(123400, 8), '¥ 1,234')
     assert.equal(context.formatSteamMoney(12345, 8), '¥ 123.45')
-})
-
-test('buy-order annotations never reload the account on mount, row changes, or remount', async () => {
-    let listRequests = 0
-    let renders = 0
-    let disposed = 0
-    const observers = []
-    const frames = new Map()
-    const emptyAccount = { orders: [], wallet: null }
-    const disposePanel = () => { disposed++ }
-    const context = vm.createContext({
-        AbortController,
-        SORSScanPanel: { mount: () => disposePanel },
-        SORSAccountMarketData: { getBuyOrders: async () => { listRequests++; return emptyAccount } },
-        document: { body: {}, querySelectorAll: (selector) => {
-            if (selector.includes('nameblock')) renders++
-            return []
-        } },
-        MutationObserver: class {
-            constructor(callback) { observers.push(callback) }
-            observe() {}
-            disconnect() {}
-        },
-        requestAnimationFrame: (callback) => { const id = Symbol(); frames.set(id, callback); return id },
-        cancelAnimationFrame: (id) => frames.delete(id)
-    })
-    const filename = path.join(__dirname, '../SORS/site/market/buy-orders.js')
-    vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename })
-    const flush = () => {
-        for (const [id, callback] of frames) {
-            frames.delete(id)
-            callback()
-        }
-    }
-    const rowChanged = [{ type: 'childList', target: {}, removedNodes: [],
-        addedNodes: [{ nodeType: 1, hasAttribute: () => false }] }]
-    const nativeCancellation = [{ type: 'attributes', target: {
-        matches: () => true, parentElement: { style: { getPropertyValue: () => 'modify' } }
-    } }]
-
-    let dispose = context.SORSBuyOrders.refresh()
-    await new Promise(setImmediate)
-    observers[0](rowChanged)
-    flush()
-    assert.equal(listRequests, 0)
-    assert.equal(renders, 0)
-
-    context.SORSBuyOrders.setScanData(emptyAccount)
-    flush()
-    assert.equal(renders, 1)
-    observers[0](rowChanged)
-    flush()
-    assert.equal(renders, 2)
-    observers[0](nativeCancellation)
-    flush()
-    assert.equal(listRequests, 0)
-    assert.equal(renders, 2)
-
-    context.SORSBuyOrders.setScanData(emptyAccount)
-    flush()
-    dispose()
-    const previousRenders = renders
-    context.SORSBuyOrders.setScanData(emptyAccount)
-    flush()
-    assert.equal(renders, previousRenders)
-    dispose = context.SORSBuyOrders.refresh()
-    observers[1](rowChanged)
-    flush()
-    await new Promise(setImmediate)
-    assert.equal(listRequests, 0)
-    assert.equal(renders, previousRenders)
-    dispose()
-    assert.equal(disposed, 2)
 })

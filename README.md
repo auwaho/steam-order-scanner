@@ -27,7 +27,7 @@ The extension popup is where you can set your profit threshold and adjust scan t
 
 ## A few other handy things
 
-- After starting a scan, see the break-even sale price next to matching buy orders.
+- See the break-even sale price next to your buy orders.
 - See the totals buyers pay and what you'd receive after fees. [My Active Sell Listings](https://steamcommunity.com/market/activelistings)
 - On supported item pages, see the seller's proceeds and how many sold in the last 24 hours.
 - Use **Show more orders** to expand the price tables. For items with variants, pick the exact variant and open its buy-order table.

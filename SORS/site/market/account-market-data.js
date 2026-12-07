@@ -22,46 +22,51 @@ var SORSAccountMarketData = (() => {
     async function getBuyOrders(signal) {
         const { orders, warning } = await readBuyOrders(signal)
         signal?.throwIfAborted()
-        const wallet = orders.length ? await waitForRead(getMarketWallet(), signal) : null
+        const wallet = orders.length ? await getMarketWallet(signal) : null
         signal?.throwIfAborted()
         return { orders, total: orders.length, wallet, warning }
     }
 
     async function readBuyOrders(signal) {
+        const pageSize = 100
         const orders = new Map()
         let reportedTotal
         let start = 0
+        let count = pageSize
         let inconsistent = false
         while (true) {
             signal?.throwIfAborted()
-            const count = start === 0 ? 50 : 25
             const page = await queryAction(actionPath, 'QueryMyBuyOrders', [start, count, true], signal)
             signal?.throwIfAborted()
-            if (page?.eResult !== 1 || !Array.isArray(page.rgBuyOrders)) {
+            const currentFormat = Array.isArray(page?.rgItems)
+            const rows = currentFormat ? page.rgItems : page?.rgBuyOrders
+            if (page?.eResult !== 1 || !Array.isArray(rows)) {
                 throw new Error('Steam did not return your buy orders. Make sure you are signed in.')
             }
-            const { rgBuyOrders, cTotalBuyOrders, bMore } = page
-            if (!Number.isSafeInteger(cTotalBuyOrders) || cTotalBuyOrders < 0 || typeof bMore !== 'boolean') {
+            const total = currentFormat ? page.cTotal : page.cTotalBuyOrders
+            if (!Number.isSafeInteger(total) || total < 0 || (!currentFormat && typeof page.bMore !== 'boolean')) {
                 throw new Error('Steam returned invalid buy order pagination data.')
             }
-            if (reportedTotal !== undefined && reportedTotal !== cTotalBuyOrders) inconsistent = true
-            reportedTotal = cTotalBuyOrders
+            if (reportedTotal !== undefined && reportedTotal !== total) inconsistent = true
+            reportedTotal = total
 
             const previousSize = orders.size
-            for (const row of rgBuyOrders) {
+            for (const row of rows) {
                 const order = normalizeBuyOrder(row)
                 if (orders.has(order.buy_orderid)) inconsistent = true
                 orders.set(order.buy_orderid, order)
             }
 
             // Steam's offset counts every returned row, including duplicates.
-            start += rgBuyOrders.length
-            if (!bMore) break
+            start += rows.length
+            const hasMore = currentFormat ? start < total : page.bMore
+            if (!hasMore) break
             if (start >= reportedTotal) inconsistent = true
             if (orders.size === previousSize) {
                 inconsistent = true
                 break
             }
+            count = currentFormat ? pageSize : 25
         }
 
         const orderLabel = orders.size === 1 ? 'buy order' : 'buy orders'
@@ -108,9 +113,10 @@ var SORSAccountMarketData = (() => {
         return order
     }
 
-    function getMarketWallet() {
+    function getMarketWallet(signal) {
+        signal?.throwIfAborted()
         // Steam uses this endpoint for price rounding. Keep only the fields needed for calculations.
-        return walletRequest ??= queryAction(actionPath, 'QueryUserBillingInfo', [])
+        walletRequest ??= queryAction(actionPath, 'QueryUserBillingInfo', [])
             .then((response) => {
                 if (response?.success !== true && response?.success !== 1) {
                     throw new Error('Steam wallet settings unavailable')
@@ -129,6 +135,7 @@ var SORSAccountMarketData = (() => {
                 // Coalesce concurrent readers, then refresh the account context on the next read.
                 walletRequest = undefined
             })
+        return waitForRead(walletRequest, signal)
     }
 
     function waitForRead(request, signal) {
@@ -224,5 +231,5 @@ var SORSAccountMarketData = (() => {
         }
     }
 
-    return { queryAction, getBuyOrders, getFeeCalculator, cancelBuyOrder }
+    return { queryAction, getBuyOrders, getMarketWallet, getFeeCalculator, cancelBuyOrder }
 })()

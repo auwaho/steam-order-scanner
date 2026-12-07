@@ -65,8 +65,8 @@ function response(data, status = 200) {
 function buyOrdersPage(orders, start, count, total = orders.length) {
     const page = orders.slice(start, start + count)
     return { data: {
-        eResult: 1, cTotalBuyOrders: total, bMore: start + page.length < total,
-        rgBuyOrders: page.map(({ description, ...order }) => ({ order, description }))
+        eResult: 1, cTotal: total,
+        rgItems: page.map(({ description, ...order }) => ({ order, description }))
     } }
 }
 
@@ -83,8 +83,10 @@ function scanner(options = {}) {
     const items = []
     const pages = []
     const listRequests = []
+    const feeRequests = []
     const accounts = []
     const scanData = []
+    const scanFees = []
     const session = {}
     const local = { accountWideScanSettingsSORS: true, delayPerOrderSORS: 0, ...options.initial }
     const orders = options.orders || [order(1)]
@@ -155,6 +157,7 @@ function scanner(options = {}) {
             return options.onCancel ? options.onCancel(id) : response({ data: 1 })
         }
         if (target.searchParams.get('q') === 'QueryFeeStructure') {
+            feeRequests.push(JSON.parse(target.searchParams.get('qp')))
             if (options.feeDelay) now += options.feeDelay
             const fee = { ecurrency: 1, fee_rate: 0, fee_cap: 0 }
             return response({ data: { steam_fee: fee, publisher_fee: fee } })
@@ -189,7 +192,9 @@ function scanner(options = {}) {
         const context = vm.createContext({ URL, Date: Clock, AbortController, console: quiet, fetch, setTimeout: timed,
             clearTimeout: (key) => timers.delete(key), location: new URL(base), window: { addEventListener() {} },
             ...(options.shareScanData ? { SORSBuyOrders: {
-                setScanData: (data) => scanData.push(data), invalidateOrder() {}
+                setScanData: (data) => scanData.push(data),
+                setScanFees: (appId, wallet, calculator) => scanFees.push({ appId, wallet, calculator }),
+                invalidateOrder() {}
             } } : {}),
             chrome: { storage, runtime: { onMessage: listener, sendMessage: send } } })
         for (const file of ['market/steam-currency.js', 'market/account-market-data.js', 'scanner/item-prices.js', 'scanner/runner.js']) {
@@ -205,7 +210,8 @@ function scanner(options = {}) {
             close: () => { tabs.delete(id); removed.emit(id) } }
     }
 
-    return { local, session, writes, items, pages, listRequests, accounts, scanData, posts, delays, openTab, tab: openTab(1),
+    return { local, session, writes, items, pages, listRequests, feeRequests, accounts, scanData, scanFees,
+        posts, delays, openTab, tab: openTab(1),
         expire: (delay) => {
             const timer = [...timers.values()].find((entry) => entry.delay === delay)
             assert.ok(timer, 'No pending timeout of ' + delay)
@@ -215,10 +221,11 @@ function scanner(options = {}) {
     }
 }
 
-test('opening Buy Orders is idle; each Start shares its one loaded account snapshot with row annotations', async () => {
+test('opening Buy Orders is idle; each Start shares the list and the scanner’s fee calculation with annotations', async () => {
     const s = scanner({ shareScanData: true })
     await new Promise(setImmediate)
     assert.deepEqual(s.listRequests, [])
+    assert.deepEqual(s.feeRequests, [])
     assert.deepEqual(s.scanData, [])
 
     for (let run = 1; run <= 2; run++) {
@@ -229,6 +236,11 @@ test('opening Buy Orders is idle; each Start shares its one loaded account snaps
         assert.equal(s.scanData.length, run * 2)
         assert.equal(s.scanData[run * 2 - 2], undefined)
         assert.equal(s.scanData[run * 2 - 1], s.accounts[run - 1])
+        assert.equal(s.scanFees.length, run)
+        assert.equal(s.scanFees[run - 1].appId, 570)
+        assert.equal(s.scanFees[run - 1].wallet, s.accounts[run - 1].wallet)
+        assert.equal(s.scanFees[run - 1].calculator.buyPriceFor(100), 100)
+        assert.deepEqual(s.feeRequests, [[570, 1]])
         assert.equal(s.local.scanStatusSORS.phase, 'completed')
     }
 })
@@ -610,7 +622,7 @@ test('Stop keeps both the last complete report and every row checked in this run
 test('629 flagged orders persist in batches with a complete live table after every checked order', async () => {
     const orders = Array.from({ length: 629 }, (_, i) => order(i + 1))
     const s = scanner({ orders, onItem: () => {
-        assert.equal(s.listRequests.length, 25, 'All order pages must load before price reads')
+        assert.equal(s.listRequests.length, 7, 'All order pages must load before price reads')
         return bookReply()
     } })
     await s.tab.start()
@@ -629,18 +641,15 @@ test('629 flagged orders persist in batches with a complete live table after eve
     assert.equal(tail.length, 0)
     assert.equal(s.local.scanLastCompletedSORS.rows.length, 629)
     assert.equal(s.local.scanLastCompletedSORS.rows[628][1], 'Item 629')
-    assert.deepEqual(s.listRequests, [
-        { start: 0, count: 50 },
-        ...Array.from({ length: 24 }, (_, i) => ({ start: 50 + i * 25, count: 25 }))
-    ])
+    assert.deepEqual(s.listRequests, Array.from({ length: 7 }, (_, i) => ({ start: i * 100, count: 100 })))
     assert.deepEqual(s.items, orders.map(({ hash_name }) => hash_name))
     assert.equal(s.local.scanStatusSORS.orderLoadWarning, null)
 })
 
 test('a changing buy-order count scans the loaded list once and retains a warning', async () => {
-    const orders = Array.from({ length: 51 }, (_, i) => order(i + 1))
+    const orders = Array.from({ length: 101 }, (_, i) => order(i + 1))
     const s = scanner({ orders,
-        onList: (start, count, request) => response(buyOrdersPage(orders, start, count, request === 1 ? 52 : 51)),
+        onList: (start, count, request) => response(buyOrdersPage(orders, start, count, request === 1 ? 102 : 101)),
         onItem: () => {
             assert.equal(s.listRequests.length, 2, 'The loaded list must be used without restarting pagination')
             return bookReply()
@@ -649,42 +658,39 @@ test('a changing buy-order count scans the loaded list once and retains a warnin
     await s.tab.start()
     await s.finished()
     assert.deepEqual(s.listRequests, [
-        { start: 0, count: 50 }, { start: 50, count: 25 }
+        { start: 0, count: 100 }, { start: 100, count: 100 }
     ])
     assert.equal(s.local.scanStatusSORS.phase, 'completed')
-    assert.equal(s.local.scanStatusSORS.checked, 51)
+    assert.equal(s.local.scanStatusSORS.checked, 101)
     assert.deepEqual(s.items, orders.map(({ hash_name }) => hash_name))
     assert.deepEqual(s.posts, [])
-    const warning = 'Steam returned inconsistent buy order pages. Loaded 51 buy orders.'
+    const warning = 'Steam returned inconsistent buy order pages. Loaded 101 buy orders.'
     assert.equal(s.local.scanStatusSORS.orderLoadWarning, warning)
     assert.equal(s.local.scanLastCompletedSORS.orderLoadWarning, warning)
     assert.equal(s.local.scanErrorSORS, true)
 })
 
 test('an incomplete list warns and scans only loaded orders with the existing automatic cancellation rule', async () => {
-    const orders = Array.from({ length: 60 }, (_, i) => order(i + 1))
+    const orders = Array.from({ length: 110 }, (_, i) => order(i + 1))
     const s = scanner({ orders, initial: { cancelFirstOrdersSORS: true, cancelHighOrdersSORS: true },
         onList: (start, count) => {
             const data = buyOrdersPage(orders, start, count)
-            if (start) {
-                data.data.rgBuyOrders = []
-                data.data.bMore = false
-            }
+            if (start) data.data.rgItems = []
             return response(data)
         }
     })
     await s.tab.start()
     await s.finished()
     assert.deepEqual(s.listRequests, [
-        { start: 0, count: 50 }, { start: 50, count: 25 }
+        { start: 0, count: 100 }, { start: 100, count: 100 }
     ])
     assert.equal(s.local.scanStatusSORS.phase, 'completed')
-    assert.equal(s.local.scanStatusSORS.total, 50)
-    assert.equal(s.local.scanStatusSORS.checked, 50)
-    assert.deepEqual(s.items, orders.slice(0, 50).map(({ hash_name }) => hash_name))
+    assert.equal(s.local.scanStatusSORS.total, 100)
+    assert.equal(s.local.scanStatusSORS.checked, 100)
+    assert.deepEqual(s.items, orders.slice(0, 100).map(({ hash_name }) => hash_name))
     assert.deepEqual(s.pages, [])
-    assert.deepEqual(s.posts.map(post => post.id), orders.slice(0, 50).map(({ buy_orderid }) => buy_orderid))
-    const warning = 'Loaded 50 buy orders. Steam reported 60.'
+    assert.deepEqual(s.posts.map(post => post.id), orders.slice(0, 100).map(({ buy_orderid }) => buy_orderid))
+    const warning = 'Loaded 100 buy orders. Steam reported 110.'
     assert.equal(s.local.scanStatusSORS.orderLoadWarning, warning)
     assert.equal(s.local.scanLastCompletedSORS.orderLoadWarning, warning)
     assert.equal(s.local.scanErrorSORS, true)

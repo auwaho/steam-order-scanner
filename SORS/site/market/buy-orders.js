@@ -23,7 +23,7 @@ var SORSBuyOrders = (() => {
             const url = new URL(link.href)
             const match = url.pathname.match(/^\/market\/listings\/(\d+)\/([^/]+)\/?$/)
             if (url.origin !== location.origin || !match) return null
-            return JSON.stringify([Number(match[1]), decodeURIComponent(match[2])])
+            return [Number(match[1]), decodeURIComponent(match[2])]
         } catch {
             return null
         }
@@ -44,16 +44,6 @@ var SORSBuyOrders = (() => {
         return getCellValue(cell)?.textContent.trim() ?? ''
     }
 
-    function readBidInCents(bid) {
-        const match = getCellText(bid).match(/\d(?:[\d.,\s'’]*\d)?/)
-        if (!match) return NaN
-
-        const digits = match[0].replace(/[\s'’]/g, '')
-        const decimal = digits.match(/[.,](\d{1,2})$/)
-        const whole = decimal ? digits.slice(0, decimal.index) : digits
-        return Number(whole.replace(/\D/g, '')) * 100 + Number((decimal?.[1] ?? '').padEnd(2, '0'))
-    }
-
     function matchesQuantity(quantity, order) {
         const text = getCellText(quantity).match(/^([\d.,\s]+)\s*\/\s*([\d.,\s]+)$/)
         if (!text) return false
@@ -65,42 +55,32 @@ var SORSBuyOrders = (() => {
 
     function getOrderRowCells(row) {
         const cells = new Map([...row.children].map((cell) => [getColumn(cell), cell]))
-        const name = cells.get('nameblock')
+        // On small screens Steam groups both values inside the quantity column.
+        if (!cells.has('bid') && cells.has('quantity')) {
+            for (const cell of cells.get('quantity').children) cells.set(getColumn(cell), cell)
+        }
         const bid = cells.get('bid')
         const quantity = cells.get('quantity')
-        if (name && bid && quantity) return { name, bid, quantity }
+        if (bid && quantity) return { bid, quantity }
     }
 
-    function getOrderRows(orders) {
-        const byItem = new Map()
-        for (const order of orders) {
-            const key = getOrderTarget(order)
-            if (!byItem.has(key)) byItem.set(key, [])
-            byItem.get(key).push(order)
-        }
-
-        const rows = new Map()
+    function getVisibleBids() {
+        const bids = []
         for (const name of document.querySelectorAll('[style*="--grid-column"][style*="nameblock"]')) {
             if (getColumn(name) !== 'nameblock') continue
             const row = name.parentElement
-            if (!row?.getClientRects().length) continue
+            if (!row?.getClientRects().length || row.querySelector('button:disabled')) continue
+            const target = getRowTarget(name)
             const cells = getOrderRowCells(row)
-            if (!cells) continue
-            const { bid, quantity } = cells
-
-            const itemOrders = byItem.get(getRowTarget(name)) ?? []
-            const price = readBidInCents(bid)
-            const matching = itemOrders.filter((order) => {
-                return Number(order.price) === price && matchesQuantity(quantity, order)
-            })
-            const [order] = matching
-            if (!order || matching.some((candidate) =>
-                candidate.appid !== order.appid || candidate.wallet_currency !== order.wallet_currency ||
-                candidate.price !== order.price)) continue
-            // Price annotations are shared when every candidate has the same fee and currency inputs.
-            rows.set(row, order)
+            const price = cells && getCellValue(cells.bid)
+            if (target && price) bids.push({ appId: target[0], key: JSON.stringify(target), price, quantity: cells.quantity })
         }
-        return rows
+        return bids
+    }
+
+    function sameWallet(first, second) {
+        return !!first && !!second && first.wallet_currency === second.wallet_currency &&
+            first.floor === second.floor && first.increment === second.increment
     }
 
     function setBreakEvenPrice(nativePrice, text) {
@@ -195,37 +175,15 @@ var SORSBuyOrders = (() => {
         }
     }
 
-    function render({ orders, wallet }, getFees, syncPriceTooltips) {
-        const retained = new Set()
-        const priceTargets = new Map()
-        for (const [row, order] of getOrderRows(orders)) {
-            const currency = Number(order.wallet_currency)
-            const price = Number(order.price)
-            const bid = [...row.children].find((cell) => getColumn(cell) === 'bid')
-            const nativePrice = bid && getCellValue(bid)
-            if (!nativePrice) continue
-            priceTargets.set(nativePrice, 'This is the price you will pay.')
-            if (Number(wallet?.wallet_currency) !== currency) continue
-            const breakeven = getFees(order.appid, wallet)?.buyPriceFor(price)
-            if (Number.isSafeInteger(breakeven)) {
-                const annotation = setBreakEvenPrice(nativePrice, formatSteamMoney(breakeven, currency))
-                retained.add(annotation)
-                priceTargets.set(annotation.firstElementChild, 'Sell at this price to break even after fees.')
-            }
-        }
-
-        document.querySelectorAll(breakEvenSelector).forEach((element) => {
-            if (!retained.has(element)) element.remove()
-        })
-        syncPriceTooltips(priceTargets)
-    }
-
     function refresh() {
+        const controller = new AbortController()
+        const { signal } = controller
         let active = true
-        let data
+        let wallet
         let frame
         const fees = new Map()
-        const failedFees = new Set()
+        const ordersByTarget = new Map()
+        const invalidated = new Set()
         const priceTooltips = new Map()
 
         function syncPriceTooltips(targets) {
@@ -246,57 +204,103 @@ var SORSBuyOrders = (() => {
         }
 
         function scheduleRender() {
-            if (!active || !data || frame !== undefined) return
+            if (!active || frame !== undefined) return
             frame = requestAnimationFrame(() => {
                 frame = undefined
-                if (active && data) render(data, getFees, syncPriceTooltips)
+                if (active) render()
             })
         }
 
-        function getFees(appId, wallet) {
-            const key = `${appId}/${wallet.wallet_currency}/${wallet.floor}/${wallet.increment}`
-            if (!fees.has(key)) {
-                fees.set(key, null)
-                SORSAccountMarketData.getFeeCalculator(appId, wallet).then((calculator) => {
-                    failedFees.delete(key)
-                    fees.set(key, calculator)
-                    scheduleRender()
-                }).catch(() => {
-                    failedFees.add(key)
-                })
-            }
-            return fees.get(key)
+        function updateWallet(nextWallet) {
+            if (!active || !nextWallet || sameWallet(wallet, nextWallet)) return
+            wallet = nextWallet
+            fees.clear()
+            scheduleRender()
         }
 
-        function setScanData(nextData) {
-            data = nextData
-            clearRowAnnotations()
-            for (const key of failedFees) fees.delete(key)
-            failedFees.clear()
+        function loadWallet() {
+            if (wallet !== undefined) return
+            wallet = null
+            SORSAccountMarketData.getMarketWallet(signal).then((value) => {
+                if (!wallet) updateWallet(value)
+            }).catch(() => {})
+        }
+
+        function getFees(appId) {
+            if (fees.has(appId)) return fees.get(appId)
+            fees.set(appId, null)
+            const context = wallet
+            SORSAccountMarketData.getFeeCalculator(appId, context, signal).then((calculator) => {
+                setScanFees(appId, context, calculator)
+            }).catch(() => {})
+            return null
+        }
+
+        function render() {
+            const bids = getVisibleBids()
+            if (bids.length) loadWallet()
+            const retained = new Set()
+            const priceTargets = new Map()
+            for (const { appId, key, price, quantity } of bids) {
+                const text = price.textContent
+                const matches = (ordersByTarget.get(key) ?? []).filter((order) =>
+                    matchesQuantity(quantity, order) &&
+                    parseSteamMarketBid(text, order.wallet_currency, order.wallet_currency) === order.price)
+                if (matches.length && matches.every((order) => invalidated.has(order.buy_orderid))) continue
+                priceTargets.set(price, 'This is the price you will pay.')
+                if (!wallet) continue
+
+                const [firstMatch] = matches
+                const orderCurrency = firstMatch && matches.every((order) => order.wallet_currency === firstMatch.wallet_currency)
+                    ? firstMatch.wallet_currency : undefined
+                const currency = wallet.wallet_currency
+                const bid = parseSteamMarketBid(text, currency, orderCurrency)
+                if (bid === null) continue
+                const breakeven = getFees(appId)?.buyPriceFor(bid)
+                if (!Number.isSafeInteger(breakeven)) continue
+                const annotation = setBreakEvenPrice(price, formatSteamMoney(breakeven, currency))
+                retained.add(annotation)
+                priceTargets.set(annotation.firstElementChild, 'Sell at this price to break even after fees.')
+            }
+
+            document.querySelectorAll(breakEvenSelector).forEach((element) => {
+                if (!retained.has(element)) element.remove()
+            })
+            syncPriceTooltips(priceTargets)
+        }
+
+        function setScanData(data) {
+            ordersByTarget.clear()
+            invalidated.clear()
+            for (const order of data?.orders ?? []) {
+                const key = getOrderTarget(order)
+                if (!ordersByTarget.has(key)) ordersByTarget.set(key, [])
+                ordersByTarget.get(key).push(order)
+            }
+            updateWallet(data?.wallet)
+            scheduleRender()
+        }
+
+        function setScanFees(appId, context, calculator) {
+            if (!active || !sameWallet(wallet, context) || fees.get(appId) === calculator) return
+            fees.set(appId, calculator)
             scheduleRender()
         }
 
         function invalidateOrder(id) {
-            if (!data) return
-            // Keep the scanner's snapshot intact while hiding a cancellation's stale row.
-            data = { ...data, orders: data.orders.filter((order) => order.buy_orderid !== id) }
+            invalidated.add(id)
             scheduleRender()
         }
 
-        const mountedAnnotations = { setScanData, invalidateOrder }
+        const mountedAnnotations = { setScanData, setScanFees, invalidateOrder }
         annotations = mountedAnnotations
         const disposePanel = SORSScanPanel.mount()
         const observer = new MutationObserver((records) => {
-            if (!data) return
-            if (records.some(({ type, target }) => type === 'attributes' && target.matches('button:disabled') &&
-                target.parentElement && getColumn(target.parentElement) === 'modify')) {
-                // Native edits can invalidate the loaded snapshot. Only a new scan reloads it.
-                setScanData(undefined)
-            }
             if (records.some(({ type, target, addedNodes, removedNodes }) => {
                 const element = target.nodeType === 3 ? target.parentElement : target
                 if (element?.closest?.(`[${enhancement}], #${panelId}`)) return false
                 const cell = element?.closest?.('[style*="--grid-column"]')
+                if (type === 'attributes') return cell && ['modify', 'nameblock'].includes(getColumn(cell))
                 const valueChanged = cell && ['bid', 'quantity'].includes(getColumn(cell))
                 if (type === 'characterData') return valueChanged
                 if (type !== 'childList') return false
@@ -308,11 +312,12 @@ var SORSBuyOrders = (() => {
         observer.observe(document.body, {
             subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['disabled']
         })
+        scheduleRender()
 
         return () => {
             active = false
+            controller.abort()
             if (annotations === mountedAnnotations) annotations = undefined
-            data = undefined
             observer.disconnect()
             if (frame !== undefined) cancelAnimationFrame(frame)
             disposePanel()
@@ -323,6 +328,7 @@ var SORSBuyOrders = (() => {
     return {
         refresh,
         setScanData(data) { annotations?.setScanData(data) },
+        setScanFees(appId, wallet, calculator) { annotations?.setScanFees(appId, wallet, calculator) },
         invalidateOrder(id) { annotations?.invalidateOrder(id) }
     }
 })()

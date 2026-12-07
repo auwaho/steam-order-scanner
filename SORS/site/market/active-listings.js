@@ -42,6 +42,8 @@ const SORSActiveListings = (() => {
 
         async function loadTotals() {
             if (!isCurrent()) return
+            clearTimeout(timer)
+            timer = undefined
             if (pending) {
                 refetch = true
                 return
@@ -49,56 +51,71 @@ const SORSActiveListings = (() => {
             pending = true
             render()
             try {
-                const listings = new Set()
+                const listings = new Map()
                 let proceeds = 0
                 let fees = 0
                 let currency
                 let total
 
-                // Steam loads 50 listings initially and then loads another 25 at a time.
-                for (let start = 0, count = 50; ; start += count, count = 25) {
+                for (let start = 0; ; ) {
                     const page = await SORSAccountMarketData.queryAction('/market/actions', 'QueryMyListings',
-                        [start, count, options], signal)
+                        [start, 100, options], signal)
                     if (!isCurrent()) return
-                    if (Number(page?.eResult) !== 1 || !Array.isArray(page.rgListings)) {
+                    if (Number(page?.eResult) !== 1 || !Array.isArray(page.rgItems)) {
                         throw new Error('Steam did not return active listings')
                     }
 
-                    total ??= Number(page.cTotalListings)
-                    if (!Number.isSafeInteger(total) || total < 0 || total !== Number(page.cTotalListings)) {
+                    total ??= Number(page.cTotal)
+                    if (page.cTotal == null || !Number.isSafeInteger(total) || total < 0 || total !== Number(page.cTotal)) {
                         throw new Error('Steam listing count changed while loading')
                     }
 
-                    for (const { listing } of page.rgListings) {
-                        const price = Number(listing?.converted_price)
-                        const fee = Number(listing?.converted_fee)
-                        const listingCurrency = Number(listing?.converted_currencyid)
+                    const previousSize = listings.size
+                    for (const { listing } of page.rgItems) {
+                        const price = Number(listing?.price)
+                        const steamFee = Number(listing?.steam_fee)
+                        const publisherFee = Number(listing?.publisher_fee)
+                        const listingCurrency = Number(listing?.currencyid)
                         const listingId = listing?.listingid
                         currency ??= listingCurrency
                         if (
-                            !listingId || listings.has(listingId) ||
-                            listing.converted_price == null || listing.converted_fee == null ||
+                            typeof listingId !== 'string' || !/^\d+$/.test(listingId) ||
+                            listing.price == null || listing.steam_fee == null || listing.publisher_fee == null ||
                             !Number.isSafeInteger(price) || price < 0 ||
-                            !Number.isSafeInteger(fee) || fee < 0 ||
-                            !Number.isSafeInteger(currency) || currency <= 0 || currency !== listingCurrency
+                            !Number.isSafeInteger(steamFee) || steamFee < 0 ||
+                            !Number.isSafeInteger(publisherFee) || publisherFee < 0 ||
+                            !Number.isSafeInteger(currency) || currency <= 2000 || currency !== listingCurrency
                         ) {
                             throw new Error('Steam returned incomplete or inconsistent listing prices')
                         }
 
-                        listings.add(listingId)
+                        const values = JSON.stringify([price, steamFee, publisherFee, listingCurrency])
+                        if (listings.has(listingId)) {
+                            if (listings.get(listingId) !== values) {
+                                throw new Error('Steam returned conflicting listing prices')
+                            }
+                            continue
+                        }
+                        listings.set(listingId, values)
                         proceeds += price
-                        fees += fee
+                        fees += steamFee + publisherFee
+                        if (!Number.isSafeInteger(proceeds + fees)) {
+                            throw new Error('Steam returned invalid listing totals')
+                        }
                     }
 
-                    if (listings.size === total || !page.bMore) break
-                    if (!page.rgListings.length || listings.size > total) {
+                    start += page.rgItems.length
+                    if (listings.size > total) {
                         throw new Error('Steam returned inconsistent listing pagination')
+                    }
+                    if (listings.size === total) break
+                    if (listings.size === previousSize) {
+                        throw new Error('Steam returned only part of the active listings')
                     }
                 }
 
-                if (listings.size !== total) throw new Error('Steam returned only part of the active listings')
                 // Listing currency IDs include a 2000 offset from the wallet currency code.
-                const walletCurrency = currency >= 2000 ? currency - 2000 : currency
+                const walletCurrency = currency - 2000
                 message = total
                     ? `Active listings: ${total} · Buyers pay: ${formatSteamMoney(proceeds + fees, walletCurrency)} · You receive: ${formatSteamMoney(proceeds, walletCurrency)}`
                     : 'Active listings: 0'
@@ -120,16 +137,19 @@ const SORSActiveListings = (() => {
             const rows = new Map()
             for (const name of document.querySelectorAll('#CommunityTemplate [style*="--grid-column"][style*="nameblock"]')) {
                 const row = name.parentElement
-                if (!row || !row.getClientRects().length) continue
+                if (!row?.getClientRects().length) continue
                 const cells = [...row.children].filter((cell) =>
-                    /^(price|quantity|modify)$/.test(cell.style.getPropertyValue('--grid-column').trim()))
+                    /^(price|quantity)$/.test(cell.style.getPropertyValue('--grid-column').trim()))
                 rows.set(row, JSON.stringify([
-                    cells.map((cell) => cell.textContent),
-                    [...row.querySelectorAll('button')].map((control) => control.disabled),
-                    row.className, row.style.filter, row.style.opacity
+                    cells.map((cell) => cell.textContent), row.className, row.style.filter, row.style.opacity
                 ]))
             }
             return rows
+        }
+
+        function scheduleReload() {
+            clearTimeout(timer)
+            timer = setTimeout(loadTotals, 350)
         }
 
         function checkNativeChanges() {
@@ -137,16 +157,20 @@ const SORSActiveListings = (() => {
             if (!isCurrent()) return
             render()
             const rows = nativeRows()
-            const changed = [...previousRows].some(([row, state]) => rows.get(row) !== state)
+            // Steam keys rows by listing ID. A page switch replaces rows, while a
+            // price edit changes a retained row. Replacement alone needs no reread.
+            const changed = [...previousRows].some(([row, state]) => rows.has(row) && rows.get(row) !== state)
             previousRows = rows
-            if (!changed) return
-            clearTimeout(timer)
-            timer = setTimeout(loadTotals, 350)
+            if (changed) scheduleReload()
         }
 
         const observer = new MutationObserver((records) => {
-            if (frame !== undefined || records.every(({ target }) => summary.contains(target))) return
-            frame = requestAnimationFrame(checkNativeChanges)
+            if (records.every(({ target }) => summary.contains(target))) return
+            if (frame === undefined) frame = requestAnimationFrame(checkNativeChanges)
+            if (records.some(({ type, attributeName, target }) => type === 'attributes' && attributeName === 'disabled' && target.matches('button') &&
+                target.closest('[style*="--grid-column"]')?.style.getPropertyValue('--grid-column').trim() === 'modify')) {
+                scheduleReload()
+            }
         })
         observer.observe(document.body, {
             childList: true, characterData: true, subtree: true, attributes: true,
