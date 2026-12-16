@@ -23,6 +23,21 @@ var SORSScanPanel = (() => {
         return element
     }
 
+    function findAccountNavigation(template, orderList) {
+        const links = Array.from(template.querySelectorAll('a[href]'))
+        const findLink = (pathname) => links.find((link) => link.origin === location.origin &&
+            link.pathname.replace(/\/$/, '') === pathname && link.getClientRects().length)
+        const buy = findLink('/market/buyorders')
+        const sell = findLink('/market/activelistings')
+        if (!buy || !sell) return null
+
+        for (let nav = buy.parentElement; nav && nav !== template; nav = nav.parentElement) {
+            if (orderList && nav.contains(orderList)) break
+            if (nav.contains(sell)) return nav
+        }
+        return null
+    }
+
     function mount() {
         const controller = new AbortController()
         const { signal } = controller
@@ -105,9 +120,20 @@ var SORSScanPanel = (() => {
 
         function ensureMounted() {
             if (!active) return
-            const nav = document.querySelector('#CommunityTemplate a[href="buyorders"]')?.parentElement
-            if (!nav?.querySelector('a[href="activelistings"]')) return
-            if (panel.previousElementSibling !== nav) nav.after(panel)
+            const template = document.getElementById('CommunityTemplate')
+            if (!template) return
+
+            // Steam's order grid identifies the bid column without localized text or generated class names.
+            const orderList = template.querySelector('[style*="--grid-columns"][style*="bid-start"]')
+            const nav = findAccountNavigation(template, orderList)
+            if (nav) {
+                if (panel.previousElementSibling !== nav) nav.after(panel)
+            } else if (orderList) {
+                if (panel.nextElementSibling !== orderList) orderList.before(panel)
+            } else {
+                const content = template.querySelector('main, [role="main"], #pagecontent') ?? template
+                if (content.firstElementChild !== panel) content.prepend(panel)
+            }
         }
 
         function isCollapsed() {
